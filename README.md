@@ -1,33 +1,50 @@
 # KV-Store
 A unecessarily elaborate KV Store. Might be better than DynamoDB
 
-## Development
+## Quick start
 
-Requires `gcc`, a C++ compiler (only for the H2O build), `make`, `clang-format`, `clang-tidy`, `cmake`, `pkg-config`, `valgrind`, `curl`, and the OpenSSL and zlib development files.
-
-HTTP server: [H2O](https://github.com/h2o/h2o) (`libh2o-evloop`), a git submodule in `third_party/h2o`. `make` builds it with CMake into `build/h2o/`. Supported: Linux, macOS, BSD.
-
-Only `src/http/` can include H2O. All other code uses the wrapper in `src/http/http.h`; see `src/main.c` for an example.
-
-JSON: [yyjson](https://github.com/ibireme/yyjson), a git submodule in `third_party/yyjson`. Only `src/json/` can include it. All other code uses the wrapper in `src/json/json.h`, which has no dependency on the HTTP wrapper.
-
-After clone, run the following command to make sure all needed commands are installed, the submodule is fetched, and git hooks are enabled
+If you only want to run the server, see [Docker](#docker) instead.
 
 ```sh
-make init
+make init                # check tools, fetch submodules, enable git hooks
+cp .env.example .env     # config; see comments in the file
+make run
+curl -d '{"value":"v"}' 127.0.0.1:7890/k
+curl 127.0.0.1:7890/k
 ```
 
-The pre-commit hook checks format, runs clang-tidy on staged files, and runs `make memcheck`. CI (`.github/workflows/ci.yml`) runs the same checks on each pull request.
+Requires `gcc`, a C++ compiler, `make`, `cmake`, `pkg-config`, `clang-format`, `clang-tidy`, `valgrind`, `curl`, `sqlite3`, and OpenSSL, zlib and SQLite 3 dev files.
 
+## How it works
+
+- Reads come from an in-memory hashmap. At start, all rows load from SQLite (`KV_DB_PATH`).
+- A writer thread commits POST/DELETE to SQLite every `KV_FLUSH_INTERVAL_MS`. Failed commits retry.
+- If `KV_MAX_PENDING` changes wait, POST/DELETE return 503. GET still works.
+- HTTP: [H2O](https://github.com/h2o/h2o), only `src/http/` includes it; use `src/http/http.h`.
+- JSON: [yyjson](https://github.com/ibireme/yyjson), only `src/json/` includes it; use `src/json/json.h`.
+
+## Commands
 
 | Command | Function |
 |---|---|
-| `make` | Build `build/app`, write `build/compile_commands.json` for clangd |
-| `make test` | Build and run the server on `127.0.0.1:7890` (`curl 127.0.0.1:7890/ping`) |
-| `make memcheck` | Run the server under valgrind, send requests, fail on a memory error or leak. Port 7890 must be free |
-| `make format` | Format sources |
-| `make format-check` | Check format, no changes |
-| `make lint` | Run clang-tidy |
-| `make lint-fix` | Run clang-tidy and apply fixes |
-| `make clean` | Remove the app build, keep the H2O build |
-| `make distclean` | Remove `build/` |
+| `make` | Build `build/app` and `build/compile_commands.json` |
+| `make run` | Build and run with `./.env` |
+| `make test` | Unit tests + HTTP and shutdown tests (ports 7891, 7892) |
+| `make memcheck` | HTTP tests under valgrind (port 7890) |
+| `make bench` | Load test and profile, see [bench/README.md](bench/README.md) |
+| `make format` / `format-check` | Format / check format |
+| `make lint` / `lint-fix` | clang-tidy / apply fixes |
+| `make clean` / `distclean` | Remove app build / remove `build/` |
+
+Pre-commit hook and CI run format check, clang-tidy and `make memcheck`.
+
+## Docker
+
+Run `make init` first (submodules).
+
+```sh
+docker build -t kv-store .
+docker run -d --name kv -p 7890:7890 -v kv-data:/data kv-store
+```
+
+Image defaults: `KV_LISTEN_ADDR=0.0.0.0:7890`, `KV_LOG_PATH=-` (request log goes to `docker logs`), `KV_DB_PATH=/data/kv.db`. `/data` is a volume; mount a named volume to keep the database. Set other keys with `-e`, e.g. `-e KV_THREADS=4 -e KV_FLUSH_INTERVAL_MS=50`. `docker stop` sends SIGTERM: the server commits pending writes and exits 0.
