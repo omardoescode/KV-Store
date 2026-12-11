@@ -631,6 +631,8 @@ static int store_entry(kv_store *store, const char *key, const vstamp *stamp, in
   return 0;
 }
 
+#ifndef KV_FAST
+
 typedef enum {
   /** max_pending changes wait; the map is unchanged. */
   APPLY_FULL = -2,
@@ -693,6 +695,38 @@ int kv_store_del(kv_store *store, const char *key, const vstamp *stamp) {
   apply_result rc = apply(store, key, NULL, 0, stamp, now_ms());
   return rc == APPLY_LOST ? APPLY_REPLACED : rc;
 }
+#else // KV_FAST
+
+// FAST build (make FAST=1): one replica and no clocks. The last write wins, and a delete removes
+// the key at once: with no replicas to repair, a tombstone has no use. Stamps are ignored and
+// stored empty.
+
+int kv_store_put(kv_store *store, const char *key, const void *value, size_t value_len,
+                 const vstamp *stamp) {
+  (void)stamp;
+  static const vstamp none = {0};
+  pthread_mutex_lock(&store->mu);
+  int rc = store->queued + store->in_batch >= store->max_pending
+               ? -2
+               : store_entry(store, key, &none, 0, value, value_len);
+  pthread_mutex_unlock(&store->mu);
+  return rc;
+}
+
+int kv_store_del(kv_store *store, const char *key, const vstamp *stamp) {
+  (void)stamp;
+  vstamp old;
+  int64_t deleted = 0;
+  // A tombstone can only come from a database of the default build: it counts as no value.
+  int found = map_get(store->map, key, &old, &deleted, NULL, NULL);
+  if (found != 1) {
+    return found;
+  }
+  int rc = kv_store_remove(store, key);
+  return rc == 1 && deleted ? 0 : rc;
+}
+
+#endif // KV_FAST
 
 int kv_store_remove(kv_store *store, const char *key) {
   static const vstamp none = {0};

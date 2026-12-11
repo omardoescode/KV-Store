@@ -1,6 +1,16 @@
 CC := gcc
 
+# make FAST=1: the benchmark build in build-fast/ (see README): no logging, fault tolerance or
+# consistency machinery. Third-party libraries stay in build/ for both builds.
+FAST ?=
+LIB_DIR := build
+ifeq ($(FAST),1)
+BUILD_DIR := build-fast
+FAST_CPPFLAGS := -DKV_FAST
+else
 BUILD_DIR := build
+FAST_CPPFLAGS :=
+endif
 TARGET := $(BUILD_DIR)/app
 # cp with the Docker driver (production) and with the process driver (tests).
 CP_TARGET := $(BUILD_DIR)/kv-cp
@@ -15,21 +25,21 @@ CFLAGS := -std=c17 \
           -O2 -g -flto=auto
 
 H2O_DIR := third_party/h2o
-H2O_BUILD := $(BUILD_DIR)/h2o
+H2O_BUILD := $(LIB_DIR)/h2o
 H2O_LIB := $(H2O_BUILD)/libh2o-evloop.a
 H2O_DEPS := klib picotls/include quicly/include yoml picohttpparser
 
 YYJSON_DIR := third_party/yyjson
-YYJSON_OBJ := $(BUILD_DIR)/yyjson.o
+YYJSON_OBJ := $(LIB_DIR)/yyjson.o
 YYJSON_CPPFLAGS := -isystem $(YYJSON_DIR)/src
 
 SIPHASH_DIR := third_party/siphash
-SIPHASH_OBJ := $(BUILD_DIR)/siphash.o
+SIPHASH_OBJ := $(LIB_DIR)/siphash.o
 SIPHASH_CPPFLAGS := -isystem $(SIPHASH_DIR)
 
 SQLITE_LIBS := $(shell pkg-config --libs sqlite3 2>/dev/null || echo -lsqlite3)
 
-CPPFLAGS := -Isrc
+CPPFLAGS := -Isrc $(FAST_CPPFLAGS)
 
 H2O_CPPFLAGS := -isystem $(H2O_DIR)/include $(H2O_DEPS:%=-isystem $(H2O_DIR)/deps/%) \
                 -DH2O_USE_LIBUV=0 -D_GNU_SOURCE \
@@ -39,14 +49,23 @@ LDLIBS := $(YYJSON_OBJ) $(SIPHASH_OBJ) $(H2O_LIB) \
           $(shell pkg-config --libs openssl zlib 2>/dev/null || echo -lssl -lcrypto -lz) \
           $(SQLITE_LIBS) -lm
 
-SRC := $(wildcard src/*.c src/*/*.c)
-NODE_SRC := $(filter-out src/cp/%,$(SRC))
+ALL_SRC := $(wildcard src/*.c src/*/*.c)
+# Files of the FAST build only: its cp (a plain proxy) and a log without a writer thread.
+FAST_SRC := src/cp/fast_main.c src/log/sync_log.c
+ifeq ($(FAST),1)
+SRC := $(filter-out src/log/async_log.c,$(ALL_SRC))
+CP_SRC := src/cp/fast_main.c src/cp/fwd.c src/cp/hclient.c src/cp/resolve.c \
+          $(filter src/config/% src/http/% src/json/% src/keypos/% src/log/% src/vclock/%,$(SRC))
+else
+SRC := $(filter-out $(FAST_SRC),$(ALL_SRC))
 CP_SRC := $(filter-out src/main.c src/kv/% src/cp/driver_%,$(SRC))
+endif
+NODE_SRC := $(filter-out src/cp/%,$(SRC))
 OBJ := $(NODE_SRC:src/%.c=$(BUILD_DIR)/%.o)
 CP_OBJ := $(CP_SRC:src/%.c=$(BUILD_DIR)/%.o)
 DEP := $(SRC:src/%.c=$(BUILD_DIR)/%.d)
 
-FMT_FILES := $(SRC) $(wildcard src/*.h src/*/*.h tests/*.c)
+FMT_FILES := $(ALL_SRC) $(wildcard src/*.h src/*/*.h tests/*.c)
 
 .PHONY: all clean distclean run test test-hashmap test-router test-log test-config test-kv-store test-vclock test-ring test-sm test-cluster test-resolve test-controller test-cp test-e2e test-shutdown memcheck bench bench-cluster format format-check lint lint-fix init
 
@@ -289,4 +308,4 @@ clean:
 	rm -f $(TARGET) $(CP_TARGET) $(CP_PROC_TARGET) $(OBJ) $(CP_OBJ) $(DEP) $(YYJSON_OBJ) $(SIPHASH_OBJ) $(TEST_BINS)
 
 distclean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(LIB_DIR) build-fast

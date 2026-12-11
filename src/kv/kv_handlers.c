@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef KV_FAST
 /**
  * Log one line "<method> <path> <status>" after the handler responds, e.g.
  * "GET /key_144 200". The path is percent-decoded, so it writes each byte outside printable
@@ -36,6 +37,7 @@ static void log_requests(http_response *response, const http_request *request, h
   log->log(log->ctx, LOG_INFO, "%.*s %.*s %d", (int)method.len, method.ptr, (int)n, escaped,
            http_resp_status(response));
 }
+#endif // The FAST build (make FAST=1) logs no requests.
 
 /**
  * Return a NUL-terminated copy of the "{key}" path parameter and set *len to its length.
@@ -585,7 +587,11 @@ static void delete_batch_handler(http_response *response, const http_request *re
 }
 
 void kv_register_routes(http_server *server, kv_store *store, logger *log, bool sync_ack) {
+#ifndef KV_FAST
   http_use(server, log_requests, log);
+#else
+  (void)log;
+#endif
   http_handle(server, HTTP_GET, "/{key}", kv_get_handler, store);
   http_handle(server, HTTP_POST, "/{key}", sync_ack ? kv_post_sync_handler : kv_post_handler,
               store);
