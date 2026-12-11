@@ -32,12 +32,14 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 PIN_K6 = "0,1,6,7"
 PIN_CP = "2,8"
 PIN_NODES = ["3,9", "4,10", "5,11"]
+PIN_K6_DEFAULT = PIN_K6
 DIND_NAME = "kv-bench-dind"
 RELAY_IMAGE = "alpine/socat:1.8.1.1"
 NODE_EVENT = re.compile(r"SUSPECT|DEAD|spawn|RESPAWN|adding a node|migration")
 
 
 def parse_args():
+    global PIN_K6, PIN_CP, PIN_NODES
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--driver", choices=["process", "dind"], default="process")
@@ -71,8 +73,22 @@ def parse_args():
     parser.add_argument("--dind-image", default="docker:29.9.2-dind")
     parser.add_argument("--cpus", default="6", help="dind: CPU limit of the DinD container")
     parser.add_argument("--memory", default="8g", help="dind: memory limit of the DinD container")
+    parser.add_argument("--pin-k6", default=PIN_K6, help="process: CPUs of k6")
+    parser.add_argument("--pin-cp", default=PIN_CP, help="process: CPUs of cp")
+    parser.add_argument("--pin-nodes", default="/".join(PIN_NODES),
+                        help="process: CPUs of each node, separated by /")
+    parser.add_argument("--cp-threads", type=int, default=2, help="process: KV_CP_THREADS")
+    parser.add_argument("--node-threads", type=int, default=2, help="process: KV_THREADS of each node")
+    parser.add_argument("--fast", action="store_true", help="process: use the make FAST=1 build (build-fast/)")
+    parser.add_argument("--pre-vus-div", type=int, default=100,
+                        help="open loop: k6 preAllocatedVUs = rate / this")
+    parser.add_argument("--max-vus-div", type=int, default=20, help="open loop: k6 maxVUs = rate / this")
     parser.add_argument("--node-cpus", help="dind: CPU limit of each node container, so the stores are the bottleneck")
     args = parser.parse_args()
+    global CP_BIN, NODE_BIN
+    if args.fast:
+        CP_BIN, NODE_BIN = (os.path.join(ROOT, "build-fast", b) for b in ("kv-cp-proc", "app"))
+    PIN_K6, PIN_CP, PIN_NODES = args.pin_k6, args.pin_cp, args.pin_nodes.split("/")
     args.cp_port = args.cp_port or (7980 if args.driver == "process" else 8080)
     if args.driver == "dind":
         args.no_pin = True
@@ -95,8 +111,8 @@ def parse_args():
         parser.error("give --step, --rates, --closed, or a mix of them")
     if args.baseline and not args.rates:
         parser.error("--baseline needs --rates")
-    if not args.no_pin and os.cpu_count() != 12:
-        parser.error("pinning assumes 12 logical CPUs; use --no-pin")
+    if not args.no_pin and args.pin_k6 == PIN_K6_DEFAULT and os.cpu_count() != 12:
+        parser.error("default pinning assumes 12 logical CPUs; set --pin-* or use --no-pin")
     return args
 
 
@@ -199,10 +215,10 @@ def measure(args, read_pct, rate, summary_path, cluster, url=None, vus=None):
     load1 = os.getloadavg()[0]
     nodes0 = cluster.nodes()
     log_mark = cluster.log_mark()
-    # Enough VUs for 100 ms stalls, so dropped iterations mean saturation, not a k6 VU shortage.
+    # Few VUs: each VU costs k6 CPU, and too many (rate / 10) made k6 the bottleneck at ~50k req/s.
     load = {"MODE": "closed", "VUS": str(vus)} if vus else {
-        "MODE": "step", "RATE": str(rate), "PRE_VUS": str(max(100, rate // 10)),
-        "MAX_VUS": str(max(200, rate // 5))}
+        "MODE": "step", "RATE": str(rate), "PRE_VUS": str(max(50, rate // args.pre_vus_div)),
+        "MAX_VUS": str(max(200, rate // args.max_vus_div))}
     row = run_k6(args, read_pct, {**load, "DURATION": f"{args.duration}s", "PRELOAD": "0",
                                   "SUMMARY_PATH": summary_path}, cluster.cpu, url)
     nodes1 = cluster.nodes()
@@ -254,7 +270,8 @@ def process_cluster(args, node_count, replicas):
         "KV_CP_LISTEN_ADDR": f"127.0.0.1:{args.cp_port}",
         "KV_CP_DB_PATH": os.path.join(temp_dir, "cp.db"),
         "KV_CP_LOG_PATH": log_path,
-        "KV_CP_THREADS": "2",
+        "KV_CP_THREADS": str(args.cp_threads),
+        "KV_THREADS": str(args.node_threads),
         "KV_CP_INITIAL_NODES": str(node_count),
         "KV_CP_MAX_NODES": str(node_count),
         "KV_CP_REPLICAS": str(replicas),
@@ -576,8 +593,8 @@ def run(args):
     if not shutil.which("k6"):
         raise RuntimeError("k6 is required; install k6 and rerun")
     if args.driver == "process":
-        subprocess.run(["make", "-j2", "build/kv-cp-proc", "build/app"], cwd=ROOT, check=True,
-                       stdout=subprocess.DEVNULL)
+        subprocess.run(["make", "-j2", os.path.relpath(CP_BIN, ROOT), os.path.relpath(NODE_BIN, ROOT)]
+                       + (["FAST=1"] if args.fast else []), cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     else:
         for dockerfile, image in (("Dockerfile.storage", "kv-storage"), ("Dockerfile.control", "kv-control")):
             subprocess.run(["docker", "build", "-q", "-f", dockerfile, "-t", image, "."], cwd=ROOT,
