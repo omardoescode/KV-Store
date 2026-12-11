@@ -1,6 +1,11 @@
 # KV-Store
 A unecessarily elaborate KV Store. Might be better than DynamoDB
 
+## Running the KV benchmark script
+```
+chmod +x ./HW4_benchmark_exec.sh && ./HW4_benchmark_exec.sh
+```
+
 ## Quick start
 
 If you only want to run the server, see [Docker](#docker) instead.

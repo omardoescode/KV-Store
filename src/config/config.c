@@ -203,9 +203,10 @@ int cp_config_load(cp_config *cfg) {
   }
   if (read_quorum + write_quorum <= replicas) {
     (void)fprintf(stderr,
-                  "config: warning: KV_CP_READ_QUORUM=%ld + KV_CP_WRITE_QUORUM=%ld <= "
-                  "KV_CP_REPLICAS=%ld, so reads may be stale\n",
+                  "config: KV_CP_READ_QUORUM=%ld + KV_CP_WRITE_QUORUM=%ld must be > "
+                  "KV_CP_REPLICAS=%ld to read acknowledged writes\n",
                   read_quorum, write_quorum, replicas);
+    return -1;
   }
   if (2 * write_quorum <= replicas) {
     (void)fprintf(stderr,

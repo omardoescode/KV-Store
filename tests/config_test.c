@@ -258,12 +258,12 @@ static const char *cp_load_stderr(int *rc) {
   return out;
 }
 
-static void test_cp_warns_when_quorums_may_not_overlap(void) {
+static void test_cp_rejects_quorums_that_may_miss_acknowledged_writes(void) {
   int rc = -1;
   cp_set_required();
   setenv("KV_CP_READ_QUORUM", "1", 1);
   setenv("KV_CP_WRITE_QUORUM", "2", 1);
-  assert(strstr(cp_load_stderr(&rc), "stale") != NULL && rc == 0);
+  assert(strstr(cp_load_stderr(&rc), "must be > KV_CP_REPLICAS=3") != NULL && rc == -1);
   cp_set_required();
   setenv("KV_CP_READ_QUORUM", "2", 1);
   assert(strcmp(cp_load_stderr(&rc), "") == 0 && rc == 0);
@@ -272,7 +272,7 @@ static void test_cp_warns_when_quorums_may_not_overlap(void) {
   setenv("KV_CP_READ_QUORUM", "1", 1);
   setenv("KV_CP_WRITE_QUORUM", "1", 1);
   assert(strcmp(cp_load_stderr(&rc), "") == 0 && rc == 0);
-  printf("  test_cp_warns_when_quorums_may_not_overlap OK\n");
+  printf("  test_cp_rejects_quorums_that_may_miss_acknowledged_writes OK\n");
 }
 
 static void test_cp_warns_when_write_quorums_may_not_overlap(void) {
@@ -313,7 +313,7 @@ int main(void) {
   test_cp_defaults();
   test_cp_overrides();
   test_cp_bad();
-  test_cp_warns_when_quorums_may_not_overlap();
+  test_cp_rejects_quorums_that_may_miss_acknowledged_writes();
   test_cp_warns_when_write_quorums_may_not_overlap();
   test_cp_quorums_default_to_a_majority_of_replicas();
   printf("all config tests passed\n");
