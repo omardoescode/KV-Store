@@ -35,9 +35,23 @@ Requires `gcc`, a C++ compiler, `make`, `cmake`, `pkg-config`, `clang-format`, `
 | `make bench` | Load test and profile, see [bench/README.md](bench/README.md) |
 | `make format` / `format-check` | Format / check format |
 | `make lint` / `lint-fix` | clang-tidy / apply fixes |
-| `make clean` / `distclean` | Remove app build / remove `build/` |
+| `make clean` / `distclean` | Remove app build / remove `build/` and `build-fast/` |
+| `make FAST=1` | Benchmark build in `build-fast/`, see below |
 
 Pre-commit hook and CI run format check, clang-tidy and `make memcheck`.
+
+## FAST build
+
+`make FAST=1` builds `build-fast/app`, `build-fast/kv-cp` and `build-fast/kv-cp-proc` with `-DKV_FAST`, for
+benchmarks. The default build does not change. Same HTTP API and env vars.
+
+- cp (`src/cp/fast_main.c`): starts `KV_CP_INITIAL_NODES` nodes once, then sends each `/<key>` to node
+  `key_position(key) % count` over keep-alive connections and relays the answer. `GET /_cp/nodes` lists them,
+  all `ACTIVE`; no other `/_cp/` routes.
+- No replication (N = 1, `KV_CP_REPLICAS` ignored), quorum, clocks, per-key order, probes, respawn, migration,
+  autoscale or cp database. A dead node stays dead; its keys answer 503.
+- Node: no request log; last write wins; DELETE removes the key (no tombstone).
+- Logs: `src/log/sync_log.c` replaces the log thread; only rare lines (start-up, errors) remain.
 
 ## Docker
 
