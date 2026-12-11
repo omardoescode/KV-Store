@@ -71,6 +71,7 @@ def parse_args():
     parser.add_argument("--dind-image", default="docker:29.9.2-dind")
     parser.add_argument("--cpus", default="6", help="dind: CPU limit of the DinD container")
     parser.add_argument("--memory", default="8g", help="dind: memory limit of the DinD container")
+    parser.add_argument("--node-cpus", help="dind: CPU limit of each node container, so the stores are the bottleneck")
     args = parser.parse_args()
     args.cp_port = args.cp_port or (7980 if args.driver == "process" else 8080)
     if args.driver == "dind":
@@ -362,6 +363,9 @@ def dind_cluster(args, node_count, replicas):
                                "--format", '{{.Label "kv.id"}} {{.ID}}']
         node_ids = [line.split()[1] for line in subprocess.run(
             list_nodes, check=True, capture_output=True, text=True).stdout.splitlines()]
+        if args.node_cpus:
+            subprocess.run(docker + ["update", "--cpus", args.node_cpus] + node_ids,
+                           check=True, stdout=subprocess.DEVNULL)
 
         def nodes():
             try:
@@ -465,7 +469,8 @@ def write_summary(args, out, rows):
     dind = args.driver == "dind"
     if dind:
         setup = (f"Driver: dind ({args.dind_image}, --cpus {args.cpus} --memory {args.memory}; cp and node "
-                 f"containers inside it, k6 on the host, no pinning). DinD CPU = the whole DinD container")
+                 f"containers inside it, k6 on the host, no pinning"
+                 f"{', node containers --cpus ' + args.node_cpus if args.node_cpus else ''}). DinD CPU = the whole DinD container")
     else:
         setup = f"Driver: process. Pinning: {'off' if args.no_pin else 'k6 ' + PIN_K6 + ', cp ' + PIN_CP + ', nodes ' + ' / '.join(PIN_NODES)}"
     dind_head, dind_sep = (" DinD CPU |", "---:|") if dind else ("", "")
