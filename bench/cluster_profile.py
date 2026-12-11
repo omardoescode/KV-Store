@@ -79,6 +79,9 @@ def parse_args():
                         help="process: CPUs of each node, separated by /")
     parser.add_argument("--cp-threads", type=int, default=2, help="process: KV_CP_THREADS")
     parser.add_argument("--node-threads", type=int, default=2, help="process: KV_THREADS of each node")
+    parser.add_argument("--k6-procs", type=int, default=1,
+                        help="parallel k6 processes; rate and VUs are split, the CPUs of --pin-k6 too. "
+                             "Merged p50/p95/p99 = max over processes (an upper bound)")
     parser.add_argument("--fast", action="store_true", help="process: use the make FAST=1 build (build-fast/)")
     parser.add_argument("--pre-vus-div", type=int, default=100,
                         help="open loop: k6 preAllocatedVUs = rate / this")
@@ -169,13 +172,55 @@ def metric(summary, name, key, default=None):
     return summary["metrics"].get(name, {}).get("values", {}).get(key, default)
 
 
-def run_k6(args, read_pct, env, cpu, url=None):
+def merge_summaries(parts):
+    """One k6 summary from the summaries of parallel k6 processes. Counters add up, rates are
+    weighted by sample count, trend percentiles take the max over processes (an upper bound)."""
+    merged = {"metrics": {}}
+    for name in {n for p in parts for n in p["metrics"]}:
+        ms = [p["metrics"][name] for p in parts if name in p["metrics"]]
+        vals = [m.get("values", {}) for m in ms]
+        kind = ms[0].get("type")
+        out = {}
+        if kind == "counter":
+            out = {k: sum(v.get(k, 0) for v in vals) for k in ("count", "rate")}
+        elif kind == "rate":
+            passes, fails = sum(v.get("passes", 0) for v in vals), sum(v.get("fails", 0) for v in vals)
+            out = {"passes": passes, "fails": fails, "rate": passes / max(1, passes + fails)}
+        elif kind == "trend":
+            for k in {k for v in vals for k in v}:
+                xs = [v[k] for v in vals if k in v]
+                out[k] = min(xs) if k == "min" else sum(xs) / len(xs) if k == "avg" else max(xs)
+        else:
+            out = {k: max(v[k] for v in vals if k in v) for k in {k for v in vals for k in v}}
+        merged["metrics"][name] = {"type": kind, "values": out}
+    return merged
+
+
+def run_k6(args, read_pct, env, cpu, url=None, procs_n=None):
     full_env = dict(os.environ, BASE_URL=url or f"http://127.0.0.1:{args.cp_port}", READ_PCT=str(read_pct),
                     KEYS=str(args.keys), VALUE_SIZE=str(args.value_size),
                     P99_MS=str(args.p99_ms), **env)
     cmd = ["k6", "run", "--quiet", K6_SCRIPT]
-    if not args.no_pin:
-        cmd = ["taskset", "-c", PIN_K6] + cmd
+    procs_n = procs_n or args.k6_procs
+    # Split the CPUs of PIN_K6 so each k6 process gets its own share.
+    cpus = [c for part in PIN_K6.split(",") for c in (
+        range(int(part.split("-")[0]), int(part.split("-")[1]) + 1) if "-" in part else [int(part)])]
+    def proc_cmd(i):
+        if args.no_pin:
+            return cmd
+        share = cpus[i::procs_n] if procs_n > 1 else cpus
+        return ["taskset", "-c", ",".join(map(str, share))] + cmd
+    def proc_env(i):
+        if procs_n == 1:
+            return full_env
+        e = dict(full_env)
+        if "SUMMARY_PATH" in env:
+            e["SUMMARY_PATH"] = f"{env['SUMMARY_PATH']}.{i}"
+        for key in ("RATE", "PRE_VUS", "MAX_VUS", "VUS"):
+            if key in e:
+                total = int(e[key])
+                e[key] = str(total // procs_n + (1 if i < total % procs_n else 0))
+        return e
     def sample():
         # A node that dies mid-run takes its counter with it; the node event check flags the run.
         try:
@@ -185,19 +230,34 @@ def run_k6(args, read_pct, env, cpu, url=None):
 
     cpu0 = sample()
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, cwd=ROOT, env=full_env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+    procs = [subprocess.Popen(proc_cmd(i), cwd=ROOT, env=proc_env(i), stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) for i in range(procs_n)]
+    exits, k6_cpu = [], 0.0
     try:
-        _, status, usage = os.wait4(proc.pid, 0)
+        for proc in procs:
+            _, status, usage = os.wait4(proc.pid, 0)
+            exits.append(os.waitstatus_to_exitcode(status))
+            k6_cpu += usage.ru_utime + usage.ru_stime
     except KeyboardInterrupt:
-        proc.kill()
-        proc.wait()
+        for proc in procs:
+            proc.kill()
+            proc.wait()
         raise
     wall = time.monotonic() - t0
     cpu1 = sample()
+    if procs_n > 1 and "SUMMARY_PATH" in env:
+        paths = [f"{env['SUMMARY_PATH']}.{i}" for i in range(procs_n)]
+        if all(os.path.exists(p) for p in paths):
+            parts = []
+            for p in paths:
+                with open(p) as stream:
+                    parts.append(json.load(stream))
+                os.remove(p)
+            with open(env["SUMMARY_PATH"], "w") as stream:
+                json.dump(merge_summaries(parts), stream, indent=2)
     return {
-        "k6_exit": os.waitstatus_to_exitcode(status),
-        "k6_cpu": (usage.ru_utime + usage.ru_stime) / wall,
+        "k6_exit": next((e for e in exits if e not in (0, 99)), max(exits)),
+        "k6_cpu": k6_cpu / wall,
         **{key: (cpu1[key] - cpu0[key]) / wall for key in cpu1 if key in cpu0},
     }
 
@@ -444,7 +504,7 @@ def dind_cluster(args, node_count, replicas):
 def run_setup(args, node_count, replicas, repeat, out, rows):
     make_cluster = process_cluster if args.driver == "process" else dind_cluster
     with make_cluster(args, node_count, replicas) as cluster:
-        run_k6(args, 100, {"MODE": "step", "RATE": "1", "DURATION": "1s", "PRELOAD": "1"}, cluster.cpu)
+        run_k6(args, 100, {"MODE": "step", "RATE": "1", "DURATION": "1s", "PRELOAD": "1"}, cluster.cpu, procs_n=1)
         quorum = int(replicas) // 2 + 1
         base = {"repeat": repeat, "nodes": node_count, "replicas": replicas,
                 "write_quorum": quorum, "read_quorum": quorum}
