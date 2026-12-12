@@ -13,7 +13,8 @@ import time
 
 import requests
 
-BASE_URL = "http://127.0.0.1:8080"
+BASE_URL = "http://127.0.0.1:7890"
+EXPECTED_NODES = 3
 NUM_THREADS = 3
 OPS_PER_THREAD = 100
 NUM_KEYS = NUM_THREADS * OPS_PER_THREAD  # keys per phase
@@ -69,7 +70,7 @@ def kv_store_operation(op_type, key, value):
 class PhaseStats:
     def __init__(self):
         self.lock = threading.Lock()
-        self.latencies = []  # successful ops only
+        self.latencies = []
         self.mismatch = 0
         self.error = 0
 
@@ -85,11 +86,10 @@ def worker(q, stats, barrier):
         status = kv_store_operation(op, key, value)
         latency = time.perf_counter() - t0
         with stats.lock:
-            if status == "ok":
-                stats.latencies.append(latency)
-            elif status == "mismatch":
+            stats.latencies.append(latency)
+            if status == "mismatch":
                 stats.mismatch += 1
-            else:
+            elif status != "ok":
                 stats.error += 1
 
 
@@ -139,15 +139,34 @@ def run_phase(op_type):
 
 def report(name, stats, elapsed):
     lats = sorted(stats.latencies)
-    ok = len(lats)
-    avg = 1e3 * sum(lats) / ok if ok else float("nan")
-    p99 = 1e3 * lats[int(0.99 * (ok - 1))] if ok else float("nan")
+    failed = stats.error + stats.mismatch
+    total = len(lats)
+    ok = total - failed
+    avg = 1e3 * sum(lats) / total if total else float("nan")
+    p99 = 1e3 * lats[int(0.99 * (total - 1))] if total else float("nan")
+    error_rate = 100.0 * failed / total if total else 0.0
     print(
         f"{name}: ok={ok} mismatch={stats.mismatch} error={stats.error} "
-        f"time={elapsed:.2f}s throughput={ok / elapsed:.1f} ops/s "
-        f"avg={avg:.2f} ms p99={p99:.2f} ms"
+        f"error_rate={error_rate:.2f}% "
+        f"time={elapsed:.2f}s throughput={total / elapsed:.1f} ops/s "
+        f"avg_latency={avg:.2f} ms p99={p99:.2f} ms"
     )
     return ok
+
+
+def require_three_nodes():
+    response = requests.get(f"{BASE_URL}/_cp/nodes", timeout=5)
+    response.raise_for_status()
+    nodes = response.json().get("nodes", [])
+    active = [
+        node for node in nodes
+        if node.get("state") == "ACTIVE" and node.get("in_ring")
+    ]
+    if len(active) != EXPECTED_NODES:
+        sys.exit(
+            f"expected {EXPECTED_NODES} ACTIVE in-ring KV nodes, "
+            f"found {len(active)}"
+        )
 
 
 if __name__ == "__main__":
@@ -155,18 +174,31 @@ if __name__ == "__main__":
     if any(p not in ("set", "get") for p in phases):
         sys.exit("usage: python kv_bench.py [set] [get]")
 
+    require_three_nodes()
+
     results = {}
     for phase in phases:
         print(f"Running {phase} phase on {NUM_KEYS} keys with {NUM_THREADS} threads...")
         results[phase] = run_phase(phase)
 
     print("\nFinal Results:")
-    total_ok, total_time = 0, 0.0
+    total_ok, total_failed, total_attempted = 0, 0, 0
+    total_time, total_latency = 0.0, 0.0
     for phase, (stats, elapsed) in results.items():
         total_ok += report(phase.upper(), stats, elapsed)
+        total_failed += stats.error + stats.mismatch
+        total_attempted += len(stats.latencies)
+        total_latency += sum(stats.latencies)
         total_time += elapsed
-    # Each successful request counts once: no multiplier.
-    print(
-        f"TOTAL: {total_ok} successful ops in {total_time:.2f}s "
-        f"({total_ok / total_time:.1f} ops/s)"
+    total_error_rate = 100.0 * total_failed / total_attempted if total_attempted else 0.0
+    total_avg_latency = (
+        1e3 * total_latency / total_attempted if total_attempted else float("nan")
     )
+    # Each request counts once: no multiplier.
+    print(
+        f"TOTAL: {total_ok} successful, {total_failed} failed in {total_time:.2f}s "
+        f"({total_attempted / total_time:.1f} ops/s, "
+        f"avg_latency={total_avg_latency:.2f} ms, error_rate={total_error_rate:.2f}%)"
+    )
+    if total_failed:
+        sys.exit(1)

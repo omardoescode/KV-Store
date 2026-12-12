@@ -403,7 +403,11 @@ static void on_read(void *ctx, const fwd_result *res) {
       repair_late(o, i);
     }
   } else if (!o->responded) {
-    if (ok && ++o->answers == o->p.read_quorum) {
+    o->answers += ok ? 1 : 0;
+    bool quorum = (bool)(o->answers >= o->p.read_quorum);
+    // Let pending replicas report a value before deciding that the key is absent.
+    bool waiting_for_late_value = (bool)(o->kind == OP_GET && !o->found && o->reads_out != 0);
+    if (quorum && !waiting_for_late_value) {
       o->decided = true;
       if (o->kind == OP_GET) {
         read_done(o);
