@@ -1,6 +1,12 @@
 #!/bin/sh
 # Storage node features for cp: schema upgrade of an old database and the tombstone purge.
 set -eu
+. "$(dirname "$0")/flags.sh"
+
+if feature_off consistency || feature_off persistence; then
+  echo "node_test: skipped: needs consistency and persistence (clocks, tombstones, database)"
+  exit 0
+fi
 
 dir=$(mktemp -d)
 export KV_LISTEN_ADDR="${KV_LISTEN_ADDR:-127.0.0.1:7893}"

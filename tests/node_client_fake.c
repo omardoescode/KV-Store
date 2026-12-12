@@ -18,6 +18,8 @@ typedef struct {
 
 typedef struct {
   bool up;
+  /** Runs, but answers nothing. */
+  bool hung;
   size_t n;
   fake_row rows[FAKE_ROWS];
 } fake_node;
@@ -40,7 +42,7 @@ const char *fake_addr(int id) {
 static fake_node *node_at(const char *addr) {
   int port = 0;
   int id = sscanf(addr, "127.0.0.1:%d", &port) == 1 ? port - FAKE_PORT : 0;
-  if (id < 1 || id >= FAKE_NODES || !nodes[id].up) {
+  if (id < 1 || id >= FAKE_NODES || !nodes[id].up || nodes[id].hung) {
     return NULL;
   }
   return &nodes[id];
@@ -105,7 +107,12 @@ bool fake_has(int id, const char *key) { return find(&nodes[id], key, strlen(key
 
 void fake_kill(int id) { nodes[id].up = false; }
 
-void fake_start(int id) { nodes[id].up = true; }
+void fake_start(int id) {
+  nodes[id].up = true;
+  nodes[id].hung = false;
+}
+
+void fake_hang(int id) { nodes[id].hung = true; }
 
 bool fake_running(int id) { return nodes[id].up; }
 

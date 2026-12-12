@@ -1,6 +1,6 @@
-// The async_log of the FAST build (make FAST=1): no writer thread and no rings. Each line is
-// written and flushed at once, so the call blocks on IO. The FAST build logs no requests, only
-// rare lines (start-up, store errors), so this costs nothing on the hot path.
+// The async_log of a build without logging (make DISABLE_LOGGING=1): no writer thread and no
+// rings. Each line is written and flushed at once, so the call blocks on IO. That build logs no
+// requests, only rare lines (start-up, store errors), so this costs nothing on the hot path.
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdlib.h>

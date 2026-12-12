@@ -1,6 +1,7 @@
 #include "cp/cluster.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -35,6 +36,12 @@ struct cluster {
   uint64_t epoch;
   long inflight[2];
   bool add_requested;
+  /** cluster_route: per node id its address while it takes writes, else NULL. */
+  _Atomic(const char *) routes[CLUSTER_MAX_NODES + 1];
+  /** Every address routes held: a reader may still hold one, so each lives until cluster_free. */
+  char **addrs;
+  size_t addr_count;
+  size_t addr_cap;
 };
 
 #define LOGF(c, level, ...) (c)->log.log((c)->log.ctx, (level), __VA_ARGS__)
@@ -61,13 +68,15 @@ cluster *cluster_new(const cp_config *cfg, cp_store *store, logger log) {
   c->store = store;
   c->log = log;
   c->ring = build_ring(c, 0, 0);
-  if (!c->ring || cp_store_ts_mark(store, &c->ts_mark) != 0 ||
+  // Without a store, no restart can hand out a timestamp again: no mark to stay below.
+  c->ts_mark = UINT64_MAX;
+  if (!c->ring || (store && cp_store_ts_mark(store, &c->ts_mark) != 0) ||
       pthread_mutex_init(&c->mu, NULL) != 0) {
     ring_free(c->ring);
     free(c);
     return NULL;
   }
-  c->last_ts = c->ts_mark;
+  c->last_ts = store ? c->ts_mark : 0;
   return c;
 }
 
@@ -78,8 +87,50 @@ void cluster_free(cluster *c) {
   ring_free(c->ring);
   ring_free(c->next);
   ring_free(c->prev);
+  for (size_t i = 0; i != c->addr_count; i++) {
+    free(c->addrs[i]);
+  }
+  free((void *)c->addrs);
   pthread_mutex_destroy(&c->mu);
   free(c);
+}
+
+/** Return the kept copy of addr, adding it if new, or NULL if out of memory. Call with mu. */
+static const char *keep_addr(cluster *c, const char *addr) {
+  for (size_t i = 0; i != c->addr_count; i++) {
+    if (strcmp(c->addrs[i], addr) == 0) {
+      return c->addrs[i];
+    }
+  }
+  if (c->addr_count == c->addr_cap) {
+    size_t cap = c->addr_cap ? c->addr_cap * 2 : 8;
+    char **grown = (char **)realloc((void *)c->addrs, cap * sizeof(*grown));
+    if (!grown) {
+      return NULL;
+    }
+    c->addrs = grown;
+    c->addr_cap = cap;
+  }
+  char *copy = strdup(addr);
+  if (copy) {
+    c->addrs[c->addr_count++] = copy;
+  }
+  return copy;
+}
+
+/** Publish the route of node id from its state and address. Call with mu. */
+static void publish_route(cluster *c, int id) {
+  const cluster_node *n = &c->nodes[id].n;
+  const char *addr =
+      n->exists && n->addr[0] && node_takes_writes(n->sm.state) ? keep_addr(c, n->addr) : NULL;
+  atomic_store_explicit(&c->routes[id], addr, memory_order_release);
+}
+
+const char *cluster_route(cluster *c, int id) {
+  if (id < 1 || id > CLUSTER_MAX_NODES) {
+    return NULL;
+  }
+  return atomic_load_explicit(&c->routes[id], memory_order_acquire);
 }
 
 static uint64_t next_ts(cluster *c) {
@@ -231,6 +282,9 @@ int cluster_drain(cluster *c, int timeout_ms) {
 }
 
 static int save_node(cluster *c, int id, const cluster_node *n) {
+  if (!c->store) {
+    return 0;
+  }
   if (!n->exists) {
     return cp_store_del_node(c->store, id);
   }
@@ -249,6 +303,7 @@ static int replace_node(cluster *c, int id, const cluster_node *n) {
   bool was_in_ring = (bool)(cur->n.exists && cur->n.in_ring);
   cur->n = *n;
   cur->forward_error = false;
+  publish_route(c, id);
   int rc = 0;
   if (was_in_ring != (bool)(n->exists && n->in_ring)) {
     ring *r = build_ring(c, 0, 0);
@@ -293,6 +348,7 @@ static unsigned step_node(cluster *c, int id, node_event ev, const char *addr) {
   cnode *cur = &c->nodes[id];
   cur->n.sm = r.next;
   memcpy(cur->n.addr, n.addr, sizeof(n.addr));
+  publish_route(c, id);
   pthread_mutex_unlock(&c->mu);
   if (changed) {
     LOGF(c, LOG_INFO, "node %d: %s -> %s", id, node_state_name(before.state),
@@ -318,6 +374,9 @@ bool cluster_take_forward_error(cluster *c, int id) {
 }
 
 void cluster_reserve_ts(cluster *c) {
+  if (!c->store) {
+    return;
+  }
   struct timespec ts;
   clock_gettime(CLOCK_REALTIME, &ts);
   uint64_t now = ((uint64_t)ts.tv_sec * 1000) + ((uint64_t)ts.tv_nsec / 1000000);
@@ -341,7 +400,7 @@ void cluster_reserve_ts(cluster *c) {
 }
 
 int cluster_set_phase(cluster *c, mig_phase phase, int target) {
-  if (cp_store_put_migration(c->store, (stored_migration){phase, target}) != 0) {
+  if (c->store && cp_store_put_migration(c->store, (stored_migration){phase, target}) != 0) {
     LOGF(c, LOG_ERROR, "migration: could not save phase %s", mig_phase_name(phase));
     return -1;
   }
@@ -403,6 +462,7 @@ void cluster_flip(cluster *c, int target) {
   pthread_mutex_lock(&c->mu);
   c->nodes[target].n.in_ring = true;
   c->nodes[target].n.sm = t.sm;
+  publish_route(c, target);
   ring *next = c->next ? c->next : build_ring(c, 0, 0);
   c->next = NULL;
   if (!c->prev) {

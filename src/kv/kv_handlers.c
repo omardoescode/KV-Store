@@ -1,4 +1,5 @@
 #include "kv_handlers.h"
+#include "config/features.h"
 #include "kv_store.h"
 #include "vclock/vclock.h"
 #include "vclock/vstamp_json.h"
@@ -8,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef KV_FAST
 /**
  * Log one line "<method> <path> <status>" after the handler responds, e.g.
  * "GET /key_144 200". The path is percent-decoded, so it writes each byte outside printable
@@ -37,7 +37,6 @@ static void log_requests(http_response *response, const http_request *request, h
   log->log(log->ctx, LOG_INFO, "%.*s %.*s %d", (int)method.len, method.ptr, (int)n, escaped,
            http_resp_status(response));
 }
-#endif // The FAST build (make FAST=1) logs no requests.
 
 /**
  * Return a NUL-terminated copy of the "{key}" path parameter and set *len to its length.
@@ -86,13 +85,11 @@ static int header_uint(const http_request *request, http_str name, uint64_t max,
  * gives the empty clock or 0. On a malformed one, respond 400 and return -1.
  */
 static int stamp_of(http_response *response, const http_request *request, vstamp *stamp) {
-#ifdef KV_FAST
-  // The FAST build ignores stamps (kv_store.c), and its cp sends none.
-  (void)response;
-  (void)request;
-  *stamp = (vstamp){0};
-  return 0;
-#endif
+  if (!KV_CONSISTENCY) {
+    // The node ignores stamps (kv_store.c), and cp sends none.
+    *stamp = (vstamp){0};
+    return 0;
+  }
   http_str clock = http_req_header(request, HTTP_STR("x-kv-clock"));
   uint64_t coord = 0;
   if (vclock_decode(clock.ptr, clock.len, &stamp->clock) != 0 ||
@@ -107,7 +104,6 @@ static int stamp_of(http_response *response, const http_request *request, vstamp
   return 0;
 }
 
-#ifdef KV_FAST
 /**
  * Respond 200 {"value":"<value>"} if value holds only printable ASCII other than '"' and '\\',
  * which the JSON writer would copy as they are. Returns false, having written nothing, otherwise.
@@ -139,7 +135,6 @@ static bool write_plain_value(http_response *response, const char *value, size_t
   }
   return true;
 }
-#endif
 
 /**
  * Route the HTTP GET request to kv_store to then access the hashmap.
@@ -169,13 +164,12 @@ static void kv_get_handler(http_response *response, const http_request *request,
     return;
   }
 
-#ifdef KV_FAST
-  if (write_plain_value(response, value, value_len)) {
+  // Without consistency GET is the hot path: skip the JSON writer for plain values.
+  if (!KV_CONSISTENCY && write_plain_value(response, value, value_len)) {
     free(value);
     free(key);
     return;
   }
-#endif
   json_builder *b = json_builder_new();
   json_node *r = json_new_obj(b);
   // An empty value comes back as NULL, and json_new_str(b, NULL, 0) fails.
@@ -635,11 +629,9 @@ static void delete_batch_handler(http_response *response, const http_request *re
 }
 
 void kv_register_routes(http_server *server, kv_store *store, logger *log, bool sync_ack) {
-#ifndef KV_FAST
-  http_use(server, log_requests, log);
-#else
-  (void)log;
-#endif
+  if (KV_LOGGING) {
+    http_use(server, log_requests, log);
+  }
   http_handle(server, HTTP_GET, "/{key}", kv_get_handler, store);
   http_handle(server, HTTP_POST, "/{key}", sync_ack ? kv_post_sync_handler : kv_post_handler,
               store);

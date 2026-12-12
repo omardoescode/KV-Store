@@ -1,10 +1,12 @@
 #include "config.h"
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "config/features.h"
 #include "cp/ring.h"
 
 // sizeof(sockaddr_un.sun_path) on Linux, with its NUL.
@@ -27,18 +29,31 @@ static int env_long(const char *name, long *out) {
   return 0;
 }
 
-int config_load(kv_config *cfg) {
-  static const char *const required[] = {"KV_LISTEN_ADDR", "KV_LOG_PATH", "KV_DB_PATH"};
-  const char *values[sizeof(required) / sizeof(required[0])];
+/**
+ * Set values[i] from the env var names[i] for i < n; each must be set and non-empty, except
+ * names[optional] (-1: none), which is "" when unset. Returns 0, or -1 after printing the missing.
+ */
+static int load_required(const char *const *names, size_t n, int optional, const char **values) {
   int missing = 0;
-  for (size_t i = 0; i != sizeof(required) / sizeof(required[0]); i++) {
-    values[i] = getenv(required[i]);
-    if (!values[i] || !*values[i]) {
-      (void)fprintf(stderr, "config: %s is required but not set\n", required[i]);
+  for (size_t i = 0; i != n; i++) {
+    values[i] = getenv(names[i]);
+    bool may_miss = (bool)(optional >= 0 && i == (size_t)optional);
+    if (may_miss && !values[i]) {
+      values[i] = "";
+    }
+    if (!may_miss && (!values[i] || !*values[i])) {
+      (void)fprintf(stderr, "config: %s is required but not set\n", names[i]);
       missing = 1;
     }
   }
-  if (missing) {
+  return missing ? -1 : 0;
+}
+
+int config_load(kv_config *cfg) {
+  static const char *const required[] = {"KV_LISTEN_ADDR", "KV_LOG_PATH", "KV_DB_PATH"};
+  const char *values[3];
+  // Without persistence the node has no database: KV_DB_PATH is optional and unused.
+  if (load_required(required, 3, KV_PERSISTENCE ? -1 : 2, values) != 0) {
     (void)fprintf(stderr, "config: set the missing vars (see .env.example)\n");
     return -1;
   }
@@ -150,15 +165,8 @@ static long node_list(const char **nodes) {
 int cp_config_load(cp_config *cfg) {
   static const char *const required[] = {"KV_CP_LISTEN_ADDR", "KV_CP_DB_PATH", "KV_CP_LOG_PATH"};
   const char *values[3];
-  int missing = 0;
-  for (size_t i = 0; i != 3; i++) {
-    values[i] = getenv(required[i]);
-    if (!values[i] || !*values[i]) {
-      (void)fprintf(stderr, "config: %s is required but not set\n", required[i]);
-      missing = 1;
-    }
-  }
-  if (missing) {
+  // Without fault tolerance cp has no database: KV_CP_DB_PATH is optional and unused.
+  if (load_required(required, 3, KV_FAULT_TOLERANCE ? -1 : 1, values) != 0) {
     return -1;
   }
   cfg->listen_addr = values[0];
@@ -179,6 +187,7 @@ int cp_config_load(cp_config *cfg) {
   long probe_ms = 1000;
   long probe_fails = 3;
   long forward_ms = 2000;
+  long start_ms = 30000;
   long base_port = 7900;
   const char *nodes = NULL;
   long node_count = node_list(&nodes);
@@ -208,6 +217,7 @@ int cp_config_load(cp_config *cfg) {
       env_range("KV_CP_PROBE_INTERVAL_MS", &probe_ms, 10, 600000) != 0 ||
       env_range("KV_CP_PROBE_FAILS", &probe_fails, 1, 1000) != 0 ||
       env_range("KV_CP_FORWARD_TIMEOUT_MS", &forward_ms, 1, 600000) != 0 ||
+      env_range("KV_CP_START_TIMEOUT_MS", &start_ms, 100, 3600000) != 0 ||
       env_range("KV_CP_NODE_BASE_PORT", &base_port, 1, 65535) != 0) {
     return -1;
   }
@@ -259,6 +269,7 @@ int cp_config_load(cp_config *cfg) {
   cfg->probe_interval_ms = (int)probe_ms;
   cfg->probe_fails = (int)probe_fails;
   cfg->forward_timeout_ms = (int)forward_ms;
+  cfg->start_timeout_ms = (int)start_ms;
   const char *image = getenv("KV_CP_NODE_IMAGE");
   cfg->node_image = image && *image ? image : "kv-storage";
   cfg->node_base_port = (int)base_port;

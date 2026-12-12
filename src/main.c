@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "config/config.h"
+#include "config/features.h"
 #include "http/http.h"
 #include "kv/kv_handlers.h"
 #include "kv/kv_store.h"
@@ -79,7 +80,8 @@ int main(void) {
   }
 
   http_server *server = http_server_new();
-  kv_register_routes(server, store, &log, cfg.sync_ack != 0);
+  // Without persistence there is nothing to commit: KV_SYNC_ACK has no effect.
+  kv_register_routes(server, store, &log, KV_PERSISTENCE && cfg.sync_ack != 0);
 
   pthread_t signal_thread;
   int status = 1;

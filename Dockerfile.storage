@@ -13,7 +13,11 @@ WORKDIR /src
 COPY Makefile ./
 COPY third_party ./third_party
 COPY src ./src
-RUN make -j"$(nproc)" build/app
+# Feature flags (see README, "Compilation"); cp and node images must use the same ones.
+ARG DISABLE_LOGGING= DISABLE_CONSISTENCY= DISABLE_FAULT_TOLERANCE= DISABLE_PERSISTENCE=
+RUN make -j"$(nproc)" DISABLE_LOGGING=$DISABLE_LOGGING DISABLE_CONSISTENCY=$DISABLE_CONSISTENCY \
+    DISABLE_FAULT_TOLERANCE=$DISABLE_FAULT_TOLERANCE DISABLE_PERSISTENCE=$DISABLE_PERSISTENCE \
+    build/app
 
 FROM debian:bookworm-slim
 

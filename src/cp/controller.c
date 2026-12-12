@@ -1,5 +1,6 @@
 #include "cp/controller_internal.h"
 
+#include "config/features.h"
 #include "cp/node_client.h"
 
 #include <stdio.h>
@@ -114,6 +115,10 @@ void controller_tick(controller *ctl) {
   heal(ctl);
   static cluster_view v;
   cluster_snapshot(ctl->c, &v);
+  if (!KV_CONSISTENCY) {
+    // One copy per key: nothing to make agree, and no ring to join (key_position % node count).
+    return;
+  }
   if (v.phase == MIG_IDLE && ctl_mono_ms() - ctl->last_anti_entropy_ms >= ANTI_ENTROPY_MS) {
     if (ctl_anti_entropy(ctl) != 0) {
       LOGF(ctl, LOG_WARN, "anti-entropy: a round failed");

@@ -1,10 +1,19 @@
 # The full system: `docker compose up --build`. Only cp runs from here; cp spawns the storage
 # nodes (kv-node-<id>, volume kv-data-<id>) on network kv-net. Nodes publish no host ports.
+# Feature flags: DISABLE_LOGGING=1 ... docker compose build (see README); both images get the
+# same flags from x-flags.
+x-flags: &flags
+  DISABLE_LOGGING: ${DISABLE_LOGGING:-}
+  DISABLE_CONSISTENCY: ${DISABLE_CONSISTENCY:-}
+  DISABLE_FAULT_TOLERANCE: ${DISABLE_FAULT_TOLERANCE:-}
+  DISABLE_PERSISTENCE: ${DISABLE_PERSISTENCE:-}
+
 services:
   cp:
     build:
       context: .
       dockerfile: Dockerfile.control
+      args: *flags
     image: kv-control
     ports:
       - "7890:7890"
@@ -31,6 +40,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.storage
+      args: *flags
     image: kv-storage
     entrypoint: ["true"]
     restart: "no"

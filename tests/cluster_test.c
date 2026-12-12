@@ -292,6 +292,36 @@ static void test_read_needs_r_replicas_that_serve_reads(void) {
   printf("  test_read_needs_r_replicas_that_serve_reads OK\n");
 }
 
+static void test_a_cluster_without_a_store_plans_writes_with_no_ts_mark(void) {
+  cluster *c = cluster_new(&cfg, NULL, (logger){quiet, NULL});
+  assert(c);
+  assert(cluster_put_node(c, 1, "n1", (node_sm){NODE_ACTIVE, 0, false}, true) == 0);
+  // No cluster_reserve_ts: without a store there is no mark to stay below.
+  int got[3];
+  assert(ids(c, "k0", true, got) == 1 && got[0] == 1);
+  assert(cluster_set_phase(c, MIG_IDLE, 0) == 0);
+  cluster_free(c);
+  printf("  test_a_cluster_without_a_store_plans_writes_with_no_ts_mark OK\n");
+}
+
+static void test_route_gives_the_address_of_a_node_that_takes_writes(void) {
+  fixture f = three_nodes();
+  assert(strcmp(cluster_route(f.c, 2), "n2") == 0);
+  assert(cluster_route(f.c, 4) == NULL);
+  assert(cluster_route(f.c, 0) == NULL);
+  (void)cluster_node_event(f.c, 2, NODE_EV_PROBE_FAIL);
+  assert(strcmp(cluster_route(f.c, 2), "n2") == 0);
+  (void)cluster_node_event(f.c, 2, NODE_EV_PROBE_FAIL);
+  assert(cluster_route(f.c, 2) == NULL);
+  (void)cluster_node_event(f.c, 2, NODE_EV_RESPAWN);
+  (void)cluster_spawned(f.c, 2, "n2b");
+  assert(strcmp(cluster_route(f.c, 2), "n2b") == 0);
+  assert(cluster_drop_node(f.c, 3) == 0);
+  assert(cluster_route(f.c, 3) == NULL);
+  done(f);
+  printf("  test_route_gives_the_address_of_a_node_that_takes_writes OK\n");
+}
+
 int main(void) {
   printf("cluster tests:\n");
   test_copy_writes_moving_keys_to_target();
@@ -306,6 +336,8 @@ int main(void) {
   test_a_respawned_replica_counts_for_writes_but_serves_no_reads();
   test_a_write_reads_the_clocks_of_w_live_replicas_even_when_r_is_larger();
   test_read_needs_r_replicas_that_serve_reads();
+  test_a_cluster_without_a_store_plans_writes_with_no_ts_mark();
+  test_route_gives_the_address_of_a_node_that_takes_writes();
   printf("all cluster tests passed\n");
   return 0;
 }

@@ -1,16 +1,29 @@
 CC := gcc
 
-# make FAST=1: the benchmark build in build-fast/ (see README): no logging, fault tolerance or
-# consistency machinery. Third-party libraries stay in build/ for both builds.
-FAST ?=
-LIB_DIR := build
-ifeq ($(FAST),1)
-BUILD_DIR := build-fast
-FAST_CPPFLAGS := -DKV_FAST
-else
-BUILD_DIR := build
-FAST_CPPFLAGS :=
+# Feature flags (see README, "Compilation"): make DISABLE_LOGGING=1 DISABLE_CONSISTENCY=1
+# DISABLE_FAULT_TOLERANCE=1 DISABLE_PERSISTENCE=1, in any combination. Each defines KV_NO_<FEATURE> (src/features.h) and
+# picks the sources below. The build stays in build/; FLAGS_STAMP holds the flag set, and every
+# object depends on it, so a different set rebuilds everything.
+DISABLE_LOGGING ?=
+DISABLE_CONSISTENCY ?=
+DISABLE_FAULT_TOLERANCE ?=
+DISABLE_PERSISTENCE ?=
+FEATURES_OFF := $(if $(filter 1,$(DISABLE_LOGGING)),logging) \
+                $(if $(filter 1,$(DISABLE_CONSISTENCY)),consistency) \
+                $(if $(filter 1,$(DISABLE_FAULT_TOLERANCE)),fault_tolerance) \
+                $(if $(filter 1,$(DISABLE_PERSISTENCE)),persistence)
+FEATURES_OFF := $(strip $(FEATURES_OFF))
+FLAG_CPPFLAGS := $(if $(filter 1,$(DISABLE_LOGGING)),-DKV_NO_LOGGING) \
+                 $(if $(filter 1,$(DISABLE_CONSISTENCY)),-DKV_NO_CONSISTENCY) \
+                 $(if $(filter 1,$(DISABLE_FAULT_TOLERANCE)),-DKV_NO_FAULT_TOLERANCE) \
+                 $(if $(filter 1,$(DISABLE_PERSISTENCE)),-DKV_NO_PERSISTENCE)
+ifneq ($(filter-out clean distclean format format-check init,$(or $(MAKECMDGOALS),all)),)
+$(info features off: $(or $(FEATURES_OFF),none))
 endif
+
+BUILD_DIR := build
+LIB_DIR := $(BUILD_DIR)
+FLAGS_STAMP := $(BUILD_DIR)/.flags
 TARGET := $(BUILD_DIR)/app
 # cp with the Docker driver (production) and with the process driver (tests).
 CP_TARGET := $(BUILD_DIR)/kv-cp
@@ -41,7 +54,7 @@ SIPHASH_CPPFLAGS := -isystem $(SIPHASH_DIR)
 
 SQLITE_LIBS := $(shell pkg-config --libs sqlite3 2>/dev/null || echo -lsqlite3)
 
-CPPFLAGS := -Isrc $(FAST_CPPFLAGS)
+CPPFLAGS := -Isrc $(strip $(FLAG_CPPFLAGS))
 
 H2O_CPPFLAGS := -isystem $(H2O_DIR)/include $(H2O_DEPS:%=-isystem $(H2O_DIR)/deps/%) \
                 -DH2O_USE_LIBUV=0 -D_GNU_SOURCE \
@@ -52,16 +65,16 @@ LDLIBS := $(YYJSON_OBJ) $(SIPHASH_OBJ) $(H2O_LIB) \
           $(SQLITE_LIBS) -lm
 
 ALL_SRC := $(wildcard src/*.c src/*/*.c)
-# Files of the FAST build only: its cp (a plain proxy) and a log without a writer thread.
-FAST_SRC := src/cp/fast_main.c src/log/sync_log.c
-ifeq ($(FAST),1)
-SRC := $(filter-out src/log/async_log.c,$(ALL_SRC))
-CP_SRC := src/cp/fast_main.c src/cp/fwd.c src/cp/hclient.c src/cp/resolve.c \
-          $(filter src/config/% src/http/% src/json/% src/keypos/% src/log/% src/vclock/%,$(SRC))
-else
-SRC := $(filter-out $(FAST_SRC),$(ALL_SRC))
+# One file of each pair is built, by the flags: the log (writer thread or none), the cp router
+# (replicated or one node per key) and the cp controller (probes and respawn, or a fixed set).
+LOG_ALT := src/log/async_log.c src/log/sync_log.c
+ROUTER_ALT := src/cp/router.c src/cp/router_hash.c
+CTL_ALT := src/cp/controller.c src/cp/nodes.c src/cp/controller_fixed.c
+LOG_SRC := $(if $(filter logging,$(FEATURES_OFF)),src/log/sync_log.c,src/log/async_log.c)
+ROUTER_SRC := $(if $(filter consistency,$(FEATURES_OFF)),src/cp/router_hash.c,src/cp/router.c)
+CTL_SRC := $(if $(filter fault_tolerance,$(FEATURES_OFF)),src/cp/controller_fixed.c,src/cp/controller.c src/cp/nodes.c)
+SRC := $(filter-out $(LOG_ALT) $(ROUTER_ALT) $(CTL_ALT),$(ALL_SRC)) $(LOG_SRC) $(ROUTER_SRC) $(CTL_SRC)
 CP_SRC := $(filter-out src/main.c src/kv/% src/cp/driver_%,$(SRC))
-endif
 NODE_SRC := $(filter-out src/cp/%,$(SRC))
 OBJ := $(NODE_SRC:src/%.c=$(BUILD_DIR)/%.o)
 CP_OBJ := $(CP_SRC:src/%.c=$(BUILD_DIR)/%.o)
@@ -69,11 +82,16 @@ DEP := $(SRC:src/%.c=$(BUILD_DIR)/%.d)
 
 FMT_FILES := $(ALL_SRC) $(wildcard src/*.h src/*/*.h tests/*.c)
 
-.PHONY: all clean distclean run test test-hashmap test-router test-log test-config test-kv-store test-vclock test-ring test-sm test-cluster test-resolve test-driver-static test-controller test-cp test-e2e test-shutdown memcheck bench bench-cluster format format-check lint lint-fix init
+.PHONY: all clean test-flags FORCE distclean run test test-hashmap test-router test-log test-config test-kv-store test-vclock test-ring test-sm test-cluster test-resolve test-driver-static test-controller test-cp test-e2e test-shutdown memcheck bench bench-cluster format format-check lint lint-fix init
 
 all: $(COMPDB) $(TARGET) $(if $(wildcard src/cp/main.c),$(CP_TARGET) $(CP_PROC_TARGET) $(CP_STATIC_TARGET))
 
-$(COMPDB): Makefile $(SRC)
+# Rewritten only when the flag set changes, so objects rebuild only then.
+$(FLAGS_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(or $(FEATURES_OFF),none)' | cmp -s - $@ || echo '$(or $(FEATURES_OFF),none)' > $@
+
+$(COMPDB): Makefile $(SRC) $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	@{ echo '['; sep=''; for f in $(SRC); do \
 		case $$f in \
@@ -128,7 +146,7 @@ $(BUILD_DIR)/hashmap/%.o: CPPFLAGS += $(SIPHASH_CPPFLAGS)
 $(BUILD_DIR)/keypos/%.o: CPPFLAGS += $(SIPHASH_CPPFLAGS)
 $(BUILD_DIR)/cp/%.o: CPPFLAGS += $(SIPHASH_CPPFLAGS) $(H2O_CPPFLAGS) $(YYJSON_CPPFLAGS)
 
-$(BUILD_DIR)/%.o: src/%.c | $(H2O_DIR)/CMakeLists.txt $(YYJSON_DIR)/src/yyjson.c $(SIPHASH_DIR)/siphash.c
+$(BUILD_DIR)/%.o: src/%.c $(FLAGS_STAMP) | $(H2O_DIR)/CMakeLists.txt $(YYJSON_DIR)/src/yyjson.c $(SIPHASH_DIR)/siphash.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -142,7 +160,7 @@ run: $(TARGET)
 HM_TEST_SRC := src/hashmap/hashmap.c tests/hashmap_test.c
 HM_TEST_BIN := $(BUILD_DIR)/hashmap_test
 
-$(HM_TEST_BIN): $(HM_TEST_SRC) src/hashmap/hashmap.h $(SIPHASH_OBJ)
+$(HM_TEST_BIN): $(HM_TEST_SRC) $(FLAGS_STAMP) src/hashmap/hashmap.h $(SIPHASH_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(SIPHASH_CPPFLAGS) $(CFLAGS) $(HM_TEST_SRC) $(SIPHASH_OBJ) -o $@
 
@@ -152,7 +170,7 @@ test-hashmap: $(HM_TEST_BIN)
 ROUTER_TEST_SRC := src/http/router.c tests/http_router_test.c
 ROUTER_TEST_BIN := $(BUILD_DIR)/http_router_test
 
-$(ROUTER_TEST_BIN): $(ROUTER_TEST_SRC) src/http/router.h src/http/http.h
+$(ROUTER_TEST_BIN): $(ROUTER_TEST_SRC) $(FLAGS_STAMP) src/http/router.h src/http/http.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(ROUTER_TEST_SRC) -o $@
 
@@ -162,7 +180,7 @@ test-router: $(ROUTER_TEST_BIN)
 LOG_TEST_SRC := src/log/log_ring.c src/log/async_log.c tests/log_test.c
 LOG_TEST_BIN := $(BUILD_DIR)/log_test
 
-$(LOG_TEST_BIN): $(LOG_TEST_SRC) src/log/log.h src/log/log_ring.h src/log/async_log.h
+$(LOG_TEST_BIN): $(LOG_TEST_SRC) $(FLAGS_STAMP) src/log/log.h src/log/log_ring.h src/log/async_log.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LOG_TEST_SRC) -o $@
 
@@ -172,7 +190,7 @@ test-log: $(LOG_TEST_BIN)
 CONFIG_TEST_SRC := src/config/config.c tests/config_test.c
 CONFIG_TEST_BIN := $(BUILD_DIR)/config_test
 
-$(CONFIG_TEST_BIN): $(CONFIG_TEST_SRC) src/config/config.h
+$(CONFIG_TEST_BIN): $(CONFIG_TEST_SRC) $(FLAGS_STAMP) src/config/config.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CONFIG_TEST_SRC) -o $@
 
@@ -183,7 +201,7 @@ KV_STORE_TEST_SRC := src/kv/kv_store.c src/hashmap/hashmap.c src/vclock/vclock.c
                      src/keypos/keypos.c tests/kv_store_test.c
 KV_STORE_TEST_BIN := $(BUILD_DIR)/kv_store_test
 
-$(KV_STORE_TEST_BIN): $(KV_STORE_TEST_SRC) src/kv/kv_store.h src/vclock/vclock.h src/hashmap/hashmap.h src/log/log.h $(SIPHASH_OBJ)
+$(KV_STORE_TEST_BIN): $(KV_STORE_TEST_SRC) $(FLAGS_STAMP) src/kv/kv_store.h src/vclock/vclock.h src/hashmap/hashmap.h src/log/log.h $(SIPHASH_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(SIPHASH_CPPFLAGS) $(CFLAGS) $(KV_STORE_TEST_SRC) $(SIPHASH_OBJ) $(SQLITE_LIBS) -o $@
 
@@ -193,7 +211,7 @@ test-kv-store: $(KV_STORE_TEST_BIN)
 VCLOCK_TEST_SRC := src/vclock/vclock.c tests/vclock_test.c
 VCLOCK_TEST_BIN := $(BUILD_DIR)/vclock_test
 
-$(VCLOCK_TEST_BIN): $(VCLOCK_TEST_SRC) src/vclock/vclock.h
+$(VCLOCK_TEST_BIN): $(VCLOCK_TEST_SRC) $(FLAGS_STAMP) src/vclock/vclock.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(VCLOCK_TEST_SRC) -o $@
 
@@ -203,7 +221,7 @@ test-vclock: $(VCLOCK_TEST_BIN)
 RING_TEST_SRC := src/cp/ring.c src/keypos/keypos.c src/vclock/vclock.c tests/ring_test.c
 RING_TEST_BIN := $(BUILD_DIR)/ring_test
 
-$(RING_TEST_BIN): $(RING_TEST_SRC) src/cp/ring.h $(SIPHASH_OBJ)
+$(RING_TEST_BIN): $(RING_TEST_SRC) $(FLAGS_STAMP) src/cp/ring.h $(SIPHASH_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(SIPHASH_CPPFLAGS) $(CFLAGS) $(RING_TEST_SRC) $(SIPHASH_OBJ) -o $@
 
@@ -213,7 +231,7 @@ test-ring: $(RING_TEST_BIN)
 SM_TEST_SRC := src/cp/sm.c tests/cp_sm_test.c
 SM_TEST_BIN := $(BUILD_DIR)/cp_sm_test
 
-$(SM_TEST_BIN): $(SM_TEST_SRC) src/cp/sm.h
+$(SM_TEST_BIN): $(SM_TEST_SRC) $(FLAGS_STAMP) src/cp/sm.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SM_TEST_SRC) -o $@
 
@@ -224,7 +242,7 @@ CLUSTER_TEST_SRC := src/cp/cluster.c src/cp/ring.c src/keypos/keypos.c src/vcloc
                     src/cp/sm.c src/cp/store.c tests/cluster_test.c
 CLUSTER_TEST_BIN := $(BUILD_DIR)/cluster_test
 
-$(CLUSTER_TEST_BIN): $(CLUSTER_TEST_SRC) src/cp/cluster.h src/cp/ring.h src/cp/sm.h src/cp/store.h $(SIPHASH_OBJ)
+$(CLUSTER_TEST_BIN): $(CLUSTER_TEST_SRC) $(FLAGS_STAMP) src/cp/cluster.h src/cp/ring.h src/cp/sm.h src/cp/store.h $(SIPHASH_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(SIPHASH_CPPFLAGS) $(CFLAGS) $(CLUSTER_TEST_SRC) $(SIPHASH_OBJ) $(SQLITE_LIBS) -o $@
 
@@ -234,7 +252,7 @@ test-cluster: $(CLUSTER_TEST_BIN)
 RESOLVE_TEST_SRC := src/cp/resolve.c tests/resolve_test.c
 RESOLVE_TEST_BIN := $(BUILD_DIR)/resolve_test
 
-$(RESOLVE_TEST_BIN): $(RESOLVE_TEST_SRC) src/cp/resolve.h src/cp/driver.h
+$(RESOLVE_TEST_BIN): $(RESOLVE_TEST_SRC) $(FLAGS_STAMP) src/cp/resolve.h src/cp/driver.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(RESOLVE_TEST_SRC) -o $@
 
@@ -245,7 +263,7 @@ DRIVER_STATIC_TEST_SRC := src/cp/driver_static.c src/cp/resolve.c src/config/con
                           tests/driver_static_test.c
 DRIVER_STATIC_TEST_BIN := $(BUILD_DIR)/driver_static_test
 
-$(DRIVER_STATIC_TEST_BIN): $(DRIVER_STATIC_TEST_SRC) src/cp/driver.h src/cp/resolve.h src/config/config.h
+$(DRIVER_STATIC_TEST_BIN): $(DRIVER_STATIC_TEST_SRC) $(FLAGS_STAMP) src/cp/driver.h src/cp/resolve.h src/config/config.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DRIVER_STATIC_TEST_SRC) -o $@
 
@@ -258,7 +276,7 @@ CTL_TEST_SRC := src/cp/controller.c src/cp/nodes.c src/cp/cluster.c \
                 tests/controller_test.c
 CTL_TEST_BIN := $(BUILD_DIR)/controller_test
 
-$(CTL_TEST_BIN): $(CTL_TEST_SRC) $(wildcard src/cp/*.h) tests/cp_fake.h $(SIPHASH_OBJ)
+$(CTL_TEST_BIN): $(CTL_TEST_SRC) $(FLAGS_STAMP) $(wildcard src/cp/*.h) tests/cp_fake.h $(SIPHASH_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(SIPHASH_CPPFLAGS) $(CFLAGS) $(CTL_TEST_SRC) $(SIPHASH_OBJ) $(SQLITE_LIBS) -o $@
 
@@ -275,6 +293,10 @@ E2E_SHARD ?= 1/1
 
 test-e2e: $(TARGET) $(CP_PROC_TARGET) $(CP_STATIC_TARGET)
 	python3 tests/e2e.py $(if $(E2E_JOBS),-j $(E2E_JOBS)) --shard $(E2E_SHARD)
+
+# Every combination of the DISABLE_* flags: build, make test, make test-e2e (LINT=1: make lint).
+test-flags:
+	tests/flags_matrix.sh
 
 test-shutdown: $(TARGET)
 	tests/shutdown_test.sh
@@ -321,7 +343,7 @@ init:
 	git config core.hooksPath .githooks
 
 clean:
-	rm -f $(TARGET) $(CP_TARGET) $(CP_PROC_TARGET) $(CP_STATIC_TARGET) $(OBJ) $(CP_OBJ) $(DEP) $(YYJSON_OBJ) $(SIPHASH_OBJ) $(TEST_BINS)
+	rm -f $(TARGET) $(CP_TARGET) $(CP_PROC_TARGET) $(CP_STATIC_TARGET) $(OBJ) $(CP_OBJ) $(DEP) $(YYJSON_OBJ) $(SIPHASH_OBJ) $(TEST_BINS) $(FLAGS_STAMP)
 
 distclean:
-	rm -rf $(LIB_DIR) build-fast
+	rm -rf $(LIB_DIR)

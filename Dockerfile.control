@@ -1,5 +1,6 @@
-# Control plane (cp) image: the entry point for clients. It spawns storage nodes as containers
-# of KV_CP_NODE_IMAGE through the Docker socket (see compose.yaml).
+# Control plane (cp) image: the entry point for clients. Two binaries, picked by the command:
+# kv-cp (default) spawns storage nodes as containers of KV_CP_NODE_IMAGE through the Docker socket;
+# kv-cp-static adopts the nodes listed in KV_CP_NODES (docker run ... kv-control kv-cp-static).
 # Multi-stage: the first stage compiles, the second has only the runtime libraries.
 
 FROM debian:bookworm AS build
@@ -13,7 +14,11 @@ WORKDIR /src
 COPY Makefile ./
 COPY third_party ./third_party
 COPY src ./src
-RUN make -j"$(nproc)" build/kv-cp
+# Feature flags (see README, "Compilation"); cp and node images must use the same ones.
+ARG DISABLE_LOGGING= DISABLE_CONSISTENCY= DISABLE_FAULT_TOLERANCE= DISABLE_PERSISTENCE=
+RUN make -j"$(nproc)" DISABLE_LOGGING=$DISABLE_LOGGING DISABLE_CONSISTENCY=$DISABLE_CONSISTENCY \
+    DISABLE_FAULT_TOLERANCE=$DISABLE_FAULT_TOLERANCE DISABLE_PERSISTENCE=$DISABLE_PERSISTENCE \
+    build/kv-cp build/kv-cp-static
 
 FROM debian:bookworm-slim
 
@@ -22,7 +27,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir /data
 
-COPY --from=build /src/build/kv-cp /usr/local/bin/kv-cp
+COPY --from=build /src/build/kv-cp /src/build/kv-cp-static /usr/local/bin/
 
 ENV KV_CP_LISTEN_ADDR=0.0.0.0:7890 \
     KV_CP_LOG_PATH=- \
@@ -33,4 +38,4 @@ ENV KV_CP_LISTEN_ADDR=0.0.0.0:7890 \
 VOLUME /data
 EXPOSE 7890
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["/usr/local/bin/kv-cp"]
+CMD ["kv-cp"]

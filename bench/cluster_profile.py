@@ -25,6 +25,13 @@ from types import SimpleNamespace
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CP_BIN = os.path.join(ROOT, "build", "kv-cp-proc")
 NODE_BIN = os.path.join(ROOT, "build", "app")
+# Features a build can turn off (Makefile: DISABLE_<FEATURE>=1).
+FEATURES = ("logging", "consistency", "fault_tolerance", "persistence")
+
+
+def make_flags(disable):
+    """make (or docker build-arg) settings that turn off the features in disable."""
+    return [f"DISABLE_{f.upper()}=1" for f in disable]
 K6_SCRIPT = os.path.join(ROOT, "bench", "k6", "kv.js")
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 # Logical CPUs i and i+6 share a physical core on a 6-core/12-thread host. k6 gets two cores so the
@@ -85,7 +92,9 @@ def parse_args():
     parser.add_argument("--limit-node", help="process: ID:QUOTA/PERIOD (us), put node ID in a new cgroup with "
                         "cpu.max QUOTA PERIOD, e.g. 3:10000/100000 = 0.1 CPU. Needs sudo. A respawned node is "
                         "not limited")
-    parser.add_argument("--fast", action="store_true", help="process: use the make FAST=1 build (build-fast/)")
+    parser.add_argument("--disable", default="", metavar="FEATURES",
+                        help="comma list of features to build without (make DISABLE_<FEATURE>=1; dind: "
+                             f"docker build args): {','.join(FEATURES)}")
     parser.add_argument("--pre-vus-div", type=int, default=100,
                         help="open loop: k6 preAllocatedVUs = rate / this")
     parser.add_argument("--max-vus-div", type=int, default=20, help="open loop: k6 maxVUs = rate / this")
@@ -97,9 +106,10 @@ def parse_args():
                         help="extra env for cp and nodes (process: nodes inherit cp env; dind: cp container "
                              "only). Repeatable")
     args = parser.parse_args()
-    global CP_BIN, NODE_BIN
-    if args.fast:
-        CP_BIN, NODE_BIN = (os.path.join(ROOT, "build-fast", b) for b in ("kv-cp-proc", "app"))
+    args.disable = sorted({f for f in args.disable.split(",") if f})
+    unknown = [f for f in args.disable if f not in FEATURES]
+    if unknown:
+        parser.error(f"--disable: unknown feature {','.join(unknown)}; known: {','.join(FEATURES)}")
     PIN_K6, PIN_CP, PIN_NODES = args.pin_k6, args.pin_cp, args.pin_nodes.split("/")
     args.cp_port = args.cp_port or (7980 if args.driver == "process" else 8080)
     if args.driver == "dind":
@@ -582,7 +592,7 @@ def knobs(args):
     pinned = not args.no_pin
     return {
         "path": "direct" if args.direct else "cp",
-        "build": "fast" if args.fast and not dind else "normal",
+        "build": ",".join(args.disable) or "default",
         "cp_threads": 2 if dind else args.cp_threads,
         "node_threads": "" if dind else args.node_threads,
         "k6_procs": args.k6_procs,
@@ -718,11 +728,12 @@ def run(args):
         raise RuntimeError("k6 is required; install k6 and rerun")
     if args.driver == "process":
         subprocess.run(["make", "-j2", os.path.relpath(CP_BIN, ROOT), os.path.relpath(NODE_BIN, ROOT)]
-                       + (["FAST=1"] if args.fast else []), cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+                       + make_flags(args.disable), cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     else:
+        build_args = [a for flag in make_flags(args.disable) for a in ("--build-arg", flag)]
         for dockerfile, image in (("Dockerfile.storage", "kv-storage"), ("Dockerfile.control", "kv-control")):
-            subprocess.run(["docker", "build", "-q", "-f", dockerfile, "-t", image, "."], cwd=ROOT,
-                           check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["docker", "build", "-q", *build_args, "-f", dockerfile, "-t", image, "."],
+                           cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         if args.baseline:
             subprocess.run(["docker", "pull", "-q", RELAY_IMAGE], check=True, stdout=subprocess.DEVNULL)
     # SIGTERM takes the Ctrl-C path, so the finally blocks remove the containers.

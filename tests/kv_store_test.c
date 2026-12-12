@@ -1,3 +1,4 @@
+#include "config/features.h"
 #include "kv/kv_store.h"
 #include "vclock/vclock.h"
 
@@ -367,6 +368,65 @@ static void test_failing_change_does_not_block_others(const char *db) {
   printf("  test_failing_change_does_not_block_others OK\n");
 }
 
+/** Without consistency (make DISABLE_CONSISTENCY=1) the node ignores stamps. */
+static void
+test_without_consistency_the_last_write_wins_and_a_delete_leaves_no_tombstone(const char *db) {
+  kv_store *store = open_store(db, 10, 1000000);
+  assert(store);
+  vstamp newer = stamp("1:2:0", 200, 1);
+  vstamp older = stamp("1:1:0", 100, 1);
+  assert(kv_store_put(store, "k", "first", 5, &newer) == 0);
+  assert(kv_store_put(store, "k", "second", 6, &older) == 0);
+  expect_value(store, "k", "second", 6);
+  assert(kv_store_del(store, "k", &newer) == 1);
+  kv_record r;
+  assert(kv_store_read(store, "k", &r) == 0);
+  assert(kv_store_del(store, "k", NULL) == 0);
+  assert(kv_store_free(store) == 0);
+  store = open_store(db, 10, 1000000);
+  assert(store);
+  assert(kv_store_read(store, "k", &r) == 0);
+  assert(kv_store_free(store) == 0);
+  printf("  test_without_consistency_the_last_write_wins_and_a_delete_leaves_no_tombstone OK\n");
+}
+
+static void record_flush(void *ctx, int status) { *(int *)ctx = status + 1; }
+
+static int count_dump_row(void *ctx, const kv_dump_row *row) {
+  char *keys = ctx;
+  (void)strncat(keys, row->key, 8);
+  return 0;
+}
+
+/** Without persistence (make DISABLE_PERSISTENCE=1) the node keeps keys in memory only. */
+static void test_without_persistence_keys_live_in_memory_only(const char *db) {
+  kv_store *store = open_store(db, 10, 1);
+  assert(store);
+  // No pending-change limit: max_pending 1 does not refuse the second write.
+  assert(kv_store_put(store, "b", "2", 1, NULL) == 0);
+  assert(kv_store_put(store, "a", "1", 1, NULL) == 0);
+  assert(kv_store_put(store, "c", "3", 1, NULL) == 0);
+  expect_value(store, "a", "1", 1);
+  int flushed = 0;
+  assert(kv_store_flush(store, true, record_flush, &flushed) == 0);
+  assert(flushed == 1);
+  char keys[16] = "";
+  assert(kv_store_dump(store, "", 2, count_dump_row, keys) == 2);
+  assert(strcmp(keys, "ab") == 0);
+  keys[0] = '\0';
+  assert(kv_store_dump(store, "b", 10, count_dump_row, keys) == 1);
+  assert(strcmp(keys, "c") == 0);
+  assert(kv_store_free(store) == 0);
+  assert(access(db, F_OK) != 0);
+  store = open_store(db, 10, 1);
+  assert(store);
+  void *got = NULL;
+  size_t got_len = 0;
+  assert(kv_store_get(store, "a", &got, &got_len) == 0);
+  assert(kv_store_free(store) == 0);
+  printf("  test_without_persistence_keys_live_in_memory_only OK\n");
+}
+
 int main(void) {
   char dir[] = "/tmp/kv_store_test.XXXXXX";
   assert(mkdtemp(dir));
@@ -374,8 +434,21 @@ int main(void) {
   (void)snprintf(db, sizeof(db), "%s/kv.db", dir);
 
   printf("kv_store tests:\n");
+  if (!KV_PERSISTENCE) {
+    test_without_persistence_keys_live_in_memory_only(db);
+    if (!KV_CONSISTENCY) {
+      char mem_db[sizeof(dir) + 16];
+      (void)snprintf(mem_db, sizeof(mem_db), "%s/lww.db", dir);
+      test_without_consistency_the_last_write_wins_and_a_delete_leaves_no_tombstone(mem_db);
+    }
+    printf("all kv_store tests passed\n");
+    (void)rmdir(dir);
+    return 0;
+  }
   test_values_survive_restart(db);
-  test_put_with_a_dominating_clock_replaces_and_a_dominated_one_does_not(db);
+  if (KV_CONSISTENCY) {
+    test_put_with_a_dominating_clock_replaces_and_a_dominated_one_does_not(db);
+  }
   test_failed_commit_keeps_changes(db);
   test_locked_shutdown_is_quick_and_fails(db);
   test_dropped_table_keeps_changes(db);
@@ -383,20 +456,26 @@ int main(void) {
   char bad_db[sizeof(dir) + 16];
   (void)snprintf(bad_db, sizeof(bad_db), "%s/bad.db", dir);
   test_failing_change_does_not_block_others(bad_db);
-  test_concurrent_puts_keep_the_winner_with_the_merged_clock(db);
-  test_a_full_tie_keeps_the_same_value_in_either_order(db);
-  test_tombstone_carries_its_clock(db);
   char purge_db[sizeof(dir) + 16];
   (void)snprintf(purge_db, sizeof(purge_db), "%s/purge.db", dir);
-  test_purge_removes_tombstones_past_the_ttl_in_the_named_segments(purge_db);
   char old_db[sizeof(dir) + 16];
   (void)snprintf(old_db, sizeof(old_db), "%s/old.db", dir);
-  test_version_column_becomes_the_timestamp_of_an_empty_clock(old_db);
+  char lww_db[sizeof(dir) + 16];
+  (void)snprintf(lww_db, sizeof(lww_db), "%s/lww.db", dir);
+  if (KV_CONSISTENCY) {
+    test_concurrent_puts_keep_the_winner_with_the_merged_clock(db);
+    test_a_full_tie_keeps_the_same_value_in_either_order(db);
+    test_tombstone_carries_its_clock(db);
+    test_purge_removes_tombstones_past_the_ttl_in_the_named_segments(purge_db);
+    test_version_column_becomes_the_timestamp_of_an_empty_clock(old_db);
+  } else {
+    test_without_consistency_the_last_write_wins_and_a_delete_leaves_no_tombstone(lww_db);
+  }
   printf("all kv_store tests passed\n");
 
   char path[sizeof(db) + 8];
   static const char *const suffixes[] = {"", "-wal", "-shm"};
-  const char *const dbs[] = {db, bad_db, purge_db, old_db};
+  const char *const dbs[] = {db, bad_db, purge_db, old_db, lww_db};
   for (size_t d = 0; d != sizeof(dbs) / sizeof(dbs[0]); d++) {
     for (size_t i = 0; i != sizeof(suffixes) / sizeof(suffixes[0]); i++) {
       (void)snprintf(path, sizeof(path), "%s%s", dbs[d], suffixes[i]);

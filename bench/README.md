@@ -12,7 +12,7 @@ python3 bench/cluster_profile.py --replicas 1,n --rates 1000,2000 --repeats 3
 python3 bench/cluster_profile.py --help
 ```
 
-`--k6-procs N` runs N k6 processes in parallel; rate, VUs and `--pin-k6` CPUs are split between them. In the merged summary, p50/p95/p99 = max over processes (an upper bound). `--fast` uses the `make FAST=1` build (`build-fast/`). Open-loop k6 starts `rate / --pre-vus-div` VUs (default 100) and can grow to `rate / --max-vus-div` (default 20): more VUs made k6 the bottleneck. On a host that does not have 12 CPUs, set `--pin-k6`, `--pin-cp`, `--pin-nodes` (`/` between nodes), and use `--cp-threads` / `--node-threads` to set threads.
+`--k6-procs N` runs N k6 processes in parallel; rate, VUs and `--pin-k6` CPUs are split between them. In the merged summary, p50/p95/p99 = max over processes (an upper bound). `--disable logging,consistency,fault_tolerance,persistence` (any subset) builds without those features: process mode passes `DISABLE_<FEATURE>=1` to `make` (the build stays in `build/`), dind mode passes them as `docker build --build-arg` to both images. See the root README, "Compilation". Open-loop k6 starts `rate / --pre-vus-div` VUs (default 100) and can grow to `rate / --max-vus-div` (default 20): more VUs made k6 the bottleneck. On a host that does not have 12 CPUs, set `--pin-k6`, `--pin-cp`, `--pin-nodes` (`/` between nodes), and use `--cp-threads` / `--node-threads` to set threads.
 
 `--replicas 1,n` runs each node count with N=1 and with N = node count. Repeats loop outermost, so
 slow host drift spreads over all setups. By default k6, cp and each node are pinned to their own
@@ -28,12 +28,12 @@ same node, preload included. This hash is not cp's SipHash, so keys spread over 
 `--env KEY=VAL` (repeatable) adds env to cp. In process mode nodes inherit cp's env, so it reaches
 them too; in dind mode it goes to the cp container only (cp passes a fixed list of node settings on).
 
-`summary.csv` records the knobs of each run (`path` cp/direct, `build` fast/normal, `cp_threads`,
+`summary.csv` records the knobs of each run (`path` cp/direct, `build` the disabled features or `default`, `cp_threads`,
 `node_threads`, `k6_procs`, `pin_k6`, `pin_cp`, `pin_nodes`, `pre_vus_div`, `max_vus_div`, `env`);
 `summary.md` shows them on its `Path:` and `Knobs:` lines.
 
 ```sh
-python3 bench/cluster_profile.py --fast --direct --nodes 3 --replicas 1 --closed 64 --env KV_SOME_KNOB=1
+python3 bench/cluster_profile.py --disable logging,consistency,fault_tolerance --direct --nodes 3 --replicas 1 --closed 64 --env KV_SOME_KNOB=1
 ```
 
 Output is written to `cluster-results/<timestamp>/` (gitignored): `summary.csv` has one row per k6

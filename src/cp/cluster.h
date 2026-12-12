@@ -79,7 +79,10 @@ typedef struct {
   const ring *prev;
 } cluster_view;
 
-/** Read the timestamp mark from store. Returns NULL on error. */
+/**
+ * Read the timestamp mark from store. A NULL store (no cp database) keeps the cluster in memory
+ * only, with no timestamp mark. Returns NULL on error.
+ */
 cluster *cluster_new(const cp_config *cfg, cp_store *store, logger log);
 void cluster_free(cluster *c);
 
@@ -93,6 +96,13 @@ int cluster_plan_read(cluster *c, const char *key, size_t key_len, plan *out);
 void cluster_done(cluster *c, uint64_t epoch);
 /** Note a failed forward to node id; join_target: it was the double-write to the target. */
 void cluster_forward_failed(cluster *c, int id, bool join_target);
+
+/**
+ * The address of node id while it takes writes (ACTIVE, SUSPECT or REPAIRING), else NULL. Lock
+ * free, for the router of the build without consistency; the string stays valid until
+ * cluster_free.
+ */
+const char *cluster_route(cluster *c, int id);
 
 /** POST /_cp/nodes: ask the controller for one more node. False at KV_CP_MAX_NODES. */
 bool cluster_request_add(cluster *c);

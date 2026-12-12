@@ -2,6 +2,7 @@
 # Starts the server, sends requests, and fails on a wrong status or body, a forged log line,
 # or an unclean SIGTERM shutdown. KV_SERVER overrides the server command (memcheck.sh sets it).
 set -eu
+. "$(dirname "$0")/flags.sh"
 
 dir=$(mktemp -d)
 export KV_LISTEN_ADDR="${KV_LISTEN_ADDR:-127.0.0.1:7892}"
@@ -100,6 +101,15 @@ for _ in 1 2 3; do
   expect 404 "$url/x%0A2026-01-01T00:00:00.000%20ERROR%20forged"
 done
 
+if feature_off consistency; then
+  # Without consistency the node ignores clocks and keeps no tombstone: the last write wins
+  expect 200 -X POST -H "x-kv-clock: 1:2:0" -H "x-kv-ts: 10" -d '{"value":"a"}' "$url/ver"
+  expect 200 -X POST -H "x-kv-clock: 1:1:0" -H "x-kv-ts: 5" -d '{"value":"b"}' "$url/ver"
+  expect_body '{"value":"b"}' "$url/ver"
+  expect 200 -X DELETE "$url/ver"
+  expect 404 "$url/_internal/get?key=ver"
+  expect 200 "$url/_internal/health"
+else
 # Clocked writes from cp: a dominating clock wins, a dominated one changes nothing, concurrent
 # ones keep the later ts with the merged clock; a delete leaves a tombstone with its clock
 c="x-kv-clock"
@@ -147,6 +157,7 @@ expect 200 -X POST -d '{"keys":["b1"]}' "$url/_internal/delete-batch"
 expect 404 "$url/b1"
 sleep 0.5
 expect_body '{"items":[{"key":"b2","value":"","clock":"1:5:0","ts":5,"coord":1,"deleted":true}],"next":"b2"}' "$url/_internal/dump?cursor=b0&limit=1"
+fi
 
 kill -TERM "$pid"
 status=0

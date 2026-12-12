@@ -1,4 +1,5 @@
 #include "config/config.h"
+#include "config/features.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -69,10 +70,30 @@ static void test_empty_optional_uses_default(void) {
   printf("  test_empty_optional_uses_default OK\n");
 }
 
+static void cp_set_required(void);
+
+/** Without persistence (make DISABLE_PERSISTENCE=1) the node has no database: no KV_DB_PATH. */
+static void test_db_path_is_optional_without_persistence(void) {
+  set_required();
+  unsetenv("KV_DB_PATH");
+  kv_config cfg;
+  assert(config_load(&cfg) == (KV_PERSISTENCE ? -1 : 0));
+  printf("  test_db_path_is_optional_without_persistence OK\n");
+}
+
+/** Without fault tolerance (make DISABLE_FAULT_TOLERANCE=1) cp has no database. */
+static void test_cp_db_path_is_optional_without_fault_tolerance(void) {
+  cp_set_required();
+  unsetenv("KV_CP_DB_PATH");
+  cp_config cfg;
+  assert(cp_config_load(&cfg) == (KV_FAULT_TOLERANCE ? -1 : 0));
+  printf("  test_cp_db_path_is_optional_without_fault_tolerance OK\n");
+}
+
 static void test_missing_required(void) {
   const char *required[] = {"KV_LISTEN_ADDR", "KV_LOG_PATH", "KV_DB_PATH"};
   kv_config cfg;
-  for (size_t i = 0; i != 3; i++) {
+  for (size_t i = 0; i != (KV_PERSISTENCE ? 3 : 2); i++) {
     set_required();
     unsetenv(required[i]);
     assert(config_load(&cfg) == -1);
@@ -141,6 +162,7 @@ static const char *const CP_VARS[] = {
     "KV_CP_READ_QUORUM",
     "KV_CP_WRITE_QUORUM",
     "KV_CP_NODES",
+    "KV_CP_START_TIMEOUT_MS",
 };
 
 static void cp_set_required(void) {
@@ -172,6 +194,7 @@ static void test_cp_defaults(void) {
   assert(cfg.probe_interval_ms == 1000);
   assert(cfg.probe_fails == 3);
   assert(cfg.forward_timeout_ms == 2000);
+  assert(cfg.start_timeout_ms == 30000);
   assert(strcmp(cfg.node_image, "kv-storage") == 0);
   assert(cfg.node_base_port == 7900);
   assert(strcmp(cfg.docker_sock, "/var/run/docker.sock") == 0);
@@ -223,7 +246,7 @@ static void test_cp_bad(void) {
   cp_set_required();
   unsetenv("KV_CP_DB_PATH");
   cp_config cfg;
-  assert(cp_config_load(&cfg) == -1);
+  assert(cp_config_load(&cfg) == (KV_FAULT_TOLERANCE ? -1 : 0));
   cp_expect_bad("KV_CP_LISTEN_ADDR", "nohostport");
   cp_expect_bad("KV_CP_REPLICAS", "4");
   cp_expect_bad("KV_CP_READ_QUORUM", "0");
@@ -356,9 +379,11 @@ int main(void) {
   test_overrides();
   test_empty_optional_uses_default();
   test_missing_required();
+  test_db_path_is_optional_without_persistence();
   test_bad_numbers();
   test_bad_listen_addr();
   test_cp_defaults();
+  test_cp_db_path_is_optional_without_fault_tolerance();
   test_cp_overrides();
   test_cp_bad();
   test_cp_rejects_quorums_that_may_miss_acknowledged_writes();

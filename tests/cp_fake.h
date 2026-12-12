@@ -20,6 +20,8 @@ const char *fake_get(int id, const char *key);
 bool fake_has(int id, const char *key);
 /** The node stops answering; driver_spawn starts it again with its data. */
 void fake_kill(int id);
+/** Node id keeps running (the driver lists it) but answers nothing until driver_spawn. */
+void fake_hang(int id);
 /** At the next driver_fault_point(phase, ...), kill node victim, or the target if victim is 0. */
 void fake_fault(const char *phase, int victim);
 

@@ -8,7 +8,10 @@
 /**
  * The controller thread of cp: probes nodes, spawns dead ones again and repairs them, runs one
  * join at a time (autoscale or POST /_cp/nodes), and writes every transition to the store before
- * its action.
+ * its action. One implementation is linked, by the fault tolerance flag: controller.c and nodes.c,
+ * or controller_fixed.c (make DISABLE_FAULT_TOLERANCE=1), which only starts the initial nodes and
+ * runs no thread. Without consistency (make DISABLE_CONSISTENCY=1) controller.c runs no
+ * anti-entropy, repair or join: a respawned node keeps its data and is the only copy of its keys.
  */
 typedef struct controller controller;
 

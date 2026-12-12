@@ -4,6 +4,7 @@
 # Then checks that a locked database makes the stop fail fast with a nonzero status, and that a
 # second signal ends a stop that waits on an open request.
 set -eu
+. "$(dirname "$0")/flags.sh"
 
 dir=$(mktemp -d)
 export KV_LISTEN_ADDR="${KV_LISTEN_ADDR:-127.0.0.1:7891}"
@@ -44,7 +45,19 @@ stop() {
   [ "$status" = "$2" ] || { echo "shutdown_test: SIG$1 exit status $status, want $2" >&2; exit 1; }
 }
 
+if feature_off persistence; then
+  # Without persistence a clean stop keeps nothing: a restart starts empty
+  start
+  curl -s -o /dev/null -X POST -d '{"value":"gone"}' "$url/k"
+  stop TERM 0 5
+  start
+  got=$(curl -s -o /dev/null -w '%{http_code}' "$url/k")
+  stop TERM 0 5
+  [ "$got" = 404 ] || { echo "shutdown_test: without persistence GET /k after restart = $got" >&2; exit 1; }
+fi
+
 for sig in TERM INT; do
+  feature_off persistence && break
   start
   got=$(curl -s -o /dev/null -w '%{http_code}' -X POST -d "{\"value\":\"$sig\"}" "$url/k")
   [ "$got" = 200 ] || { echo "shutdown_test: POST got $got" >&2; exit 1; }
@@ -59,14 +72,16 @@ for sig in TERM INT; do
   esac
 done
 
-start
-curl -s -o /dev/null -X POST -d '{"value":"lost"}' "$url/lost"
-(echo 'BEGIN IMMEDIATE;'; sleep 10) | sqlite3 "$KV_DB_PATH" &
-helper=$!
-sleep 0.5
-stop TERM 1 5
-kill "$helper" 2>/dev/null || true
-helper=
+if ! feature_off persistence; then
+  start
+  curl -s -o /dev/null -X POST -d '{"value":"lost"}' "$url/lost"
+  (echo 'BEGIN IMMEDIATE;'; sleep 10) | sqlite3 "$KV_DB_PATH" &
+  helper=$!
+  sleep 0.5
+  stop TERM 1 5
+  kill "$helper" 2>/dev/null || true
+  helper=
+fi
 
 start
 head -c 100 /dev/zero | curl -s -o /dev/null -X POST --limit-rate 1 --data-binary @- "$url/slow" &

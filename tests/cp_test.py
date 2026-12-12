@@ -2,8 +2,10 @@
 """Tests of the control plane (cp) through its HTTP API, with nodes as local processes.
 
 Starts build/kv-cp-proc (cp linked with the process driver) and the storage nodes it spawns from
-build/app. StaticDriverTest starts build/app nodes itself and build/kv-cp-static (and
-build-fast/kv-cp-static if built) with KV_CP_NODES. KV_CP_FAULT makes the process driver kill a node, or cp, when a phase starts.
+build/app. StaticDriverTest starts build/app nodes itself and build/kv-cp-static with KV_CP_NODES.
+KV_CP_FAULT makes the process driver kill a node, or cp, when a phase starts.
+Tests follow the feature flags of the build in build/ (build/.flags, see the Makefile): a test that
+needs a feature turned off is skipped, and FlagsTest checks what each flag changes.
 Run: python3 tests/cp_test.py [-k name]
 """
 import http.client
@@ -21,7 +23,6 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CP_BIN = os.path.join(ROOT, 'build', 'kv-cp-proc')
 CP_STATIC_BIN = os.path.join(ROOT, 'build', 'kv-cp-static')
-CP_FAST_STATIC_BIN = os.path.join(ROOT, 'build-fast', 'kv-cp-static')
 NODE_BIN = os.path.join(ROOT, 'build', 'app')
 # Command prefix for cp, e.g. valgrind (tests/memcheck.sh).
 CP_WRAPPER = os.environ.get('KV_CP_WRAPPER', '').split()
@@ -30,6 +31,30 @@ CP_PORT = int(os.environ.get('KV_TEST_CP_PORT', 7980))
 BASE_PORT = int(os.environ.get('KV_TEST_BASE_PORT', 7990))
 # Nodes that StaticDriverTest starts itself.
 STATIC_BASE_PORT = int(os.environ.get('KV_TEST_STATIC_BASE_PORT', BASE_PORT + 50))
+
+
+def features_off():
+    """The features the build in build/ turned off, from the stamp the Makefile writes."""
+    try:
+        with open(os.path.join(ROOT, 'build', '.flags')) as f:
+            return set(f.read().split()) - {'none'}
+    except OSError:
+        return set()
+
+
+OFF = features_off()
+
+
+def needs(*features):
+    """Skip a test, or a class, in a build without one of features."""
+    missing = [f for f in features if f in OFF]
+    return unittest.skipIf(missing, f'build without {", ".join(missing)}')
+
+
+def needs_off(*features):
+    """Run a test only in a build with each of features turned off."""
+    on = [f for f in features if f not in OFF]
+    return unittest.skipIf(on, f'build with {", ".join(on)}')
 
 
 def request(port, method, path, body=None, headers=None, timeout=10):
@@ -210,6 +235,11 @@ class PublicApiTest(ClusterTest):
         self.assertEqual(headers.get('allow'), 'GET, HEAD, POST, DELETE')
         self.assertEqual(c.req('GET', '/')[0], 404)
 
+    def test_health_is_ok_once_every_initial_node_is_active(self):
+        c = self.cluster(KV_CP_INITIAL_NODES=2, KV_CP_REPLICAS=1).start()
+        wait_for(lambda: c.req('GET', '/_cp/health')[:2] == (200, 'ok\n'), 10, 'cp healthy')
+
+    @needs('consistency')
     def test_admin_shows_nodes_and_ring(self):
         c = self.cluster(KV_CP_INITIAL_NODES=2, KV_CP_REPLICAS=2, KV_CP_VNODES=8).start()
         nodes = c.nodes()
@@ -223,6 +253,7 @@ class PublicApiTest(ClusterTest):
 
 
 class ReplicationTest(ClusterTest):
+    @needs('consistency')
     def test_write_goes_to_every_replica_with_one_version(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=2).start()
         for i in range(50):
@@ -249,6 +280,7 @@ class ReplicationTest(ClusterTest):
         self.assertEqual(c.proc.wait(10), 1)
         self.assertIn('must be > KV_CP_REPLICAS=3', c.stderr())
 
+    @needs('fault_tolerance')
     def test_cp_exits_after_repeated_spawn_failures(self):
         c = self.cluster(KV_CP_NODE_BIN='/bin/false')
         c.start(wait_nodes=0)
@@ -257,6 +289,7 @@ class ReplicationTest(ClusterTest):
 
 
 class FailureTest(ClusterTest):
+    @needs('consistency', 'fault_tolerance')
     def test_read_waits_for_a_late_replica_before_returning_not_found(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=2,
                          KV_CP_WRITE_QUORUM=2, KV_CP_FORWARD_TIMEOUT_MS=3000,
@@ -274,6 +307,7 @@ class FailureTest(ClusterTest):
         finally:
             resume.join()
 
+    @needs('consistency', 'fault_tolerance')
     def test_reads_and_writes_go_on_when_a_replica_dies(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=2,
                          KV_CP_WRITE_QUORUM=2).start()
@@ -287,6 +321,7 @@ class FailureTest(ClusterTest):
             self.assertEqual(c.put(f'k{i}', 'after'), 200)
             self.assertEqual(c.get(f'k{i}'), 'after')
 
+    @needs('consistency', 'fault_tolerance')
     def test_read_writes_the_winner_back_to_a_stale_replica(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=2,
                          KV_CP_WRITE_QUORUM=2, KV_CP_FORWARD_TIMEOUT_MS=300,
@@ -311,6 +346,7 @@ class FailureTest(ClusterTest):
         finally:
             os.kill(pid, signal.SIGCONT)
 
+    @needs('consistency', 'fault_tolerance')
     def test_anti_entropy_gives_every_replica_the_winner_of_concurrent_writes(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=2,
                          KV_CP_WRITE_QUORUM=2).start(wait_nodes=3)
@@ -326,6 +362,7 @@ class FailureTest(ClusterTest):
                  'the winner on every replica')
         self.assertEqual(c.get('k'), 'from-1')
 
+    @needs('consistency', 'fault_tolerance')
     def test_write_needs_only_w_live_replicas_when_r_is_larger(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=3,
                          KV_CP_WRITE_QUORUM=2, KV_CP_FORWARD_TIMEOUT_MS=300,
@@ -341,6 +378,8 @@ class FailureTest(ClusterTest):
             os.kill(pid, signal.SIGCONT)
         self.assertEqual(c.get('k'), 'v2')
 
+    # It counts the writes a node got in its request log.
+    @needs('consistency', 'fault_tolerance', 'logging')
     def test_read_repairs_a_stale_replica_that_answers_after_the_read_returns(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=2,
                          KV_CP_WRITE_QUORUM=2, KV_CP_FORWARD_TIMEOUT_MS=3000,
@@ -374,6 +413,7 @@ class FailureTest(ClusterTest):
             entry = json.loads(c.node_req(stale, 'GET', f'/_internal/get?key={key}')[1])
             self.assertEqual(entry['value'], 'new')
 
+    @needs('consistency', 'fault_tolerance')
     def test_a_replica_down_past_the_tombstone_ttl_does_not_bring_a_deleted_key_back(self):
         # Node 1 misses the delete and comes back (respawned after 40 failed probes) only after
         # the TTL; its peers keep the tombstone until it holds it too.
@@ -393,6 +433,7 @@ class FailureTest(ClusterTest):
         for n in (1, 2, 3):
             self.assertNotEqual(c.dump(n).get('k', ('', None, True))[2], False, f'k live on {n}')
 
+    @needs('consistency', 'fault_tolerance')
     def test_write_fails_with_two_home_replicas_down_and_no_other_node_takes_it(self):
         c = self.cluster(KV_CP_INITIAL_NODES=4, KV_CP_MAX_NODES=4, KV_CP_REPLICAS=3,
                          KV_CP_READ_QUORUM=2, KV_CP_WRITE_QUORUM=2, KV_CP_FORWARD_TIMEOUT_MS=300,
@@ -413,6 +454,7 @@ class FailureTest(ClusterTest):
         self.assertEqual(headers.get('retry-after'), '1')
         self.assertNotIn('k', c.dump(other))
 
+    @needs('consistency', 'fault_tolerance')
     def test_write_fails_when_every_replica_is_stopped(self):
         c = self.cluster(KV_CP_INITIAL_NODES=2, KV_CP_REPLICAS=2, KV_CP_FORWARD_TIMEOUT_MS=300,
                          KV_CP_PROBE_FAILS=100).start()
@@ -427,6 +469,7 @@ class FailureTest(ClusterTest):
         self.assertEqual(status, 503)
         self.assertEqual(headers.get('retry-after'), '1')
 
+    @needs('consistency', 'fault_tolerance')
     def test_dead_node_is_respawned_and_repaired_before_reads(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=2,
                          KV_CP_WRITE_QUORUM=2).start(wait_nodes=3)
@@ -455,6 +498,7 @@ class FailureTest(ClusterTest):
         self.assertEqual(status, 503)
         self.assertEqual(headers.get('retry-after'), '1')
 
+    @needs('fault_tolerance', 'persistence')
     def test_rf1_respawned_node_keeps_its_volume(self):
         c = self.cluster(KV_SYNC_ACK=1).start()
         for i in range(20):
@@ -469,12 +513,13 @@ class FailureTest(ClusterTest):
 class StaticNodes:
     """Nodes that the test starts itself, for cp with the static driver (KV_CP_NODES)."""
 
-    def __init__(self, n, base_port):
+    def __init__(self, n, base_port, start=True):
         self.dir = tempfile.mkdtemp(prefix='kv-static-nodes-')
         self.ports = [base_port + i for i in range(1, n + 1)]
         self.procs = {}
         for node_id in range(1, n + 1):
-            self.start(node_id)
+            if start:
+                self.start(node_id)
 
     def start(self, node_id):
         port = self.ports[node_id - 1]
@@ -506,14 +551,12 @@ class StaticNodes:
 class StaticDriverTest(ClusterTest):
     """cp linked with the static driver: it adopts the KV_CP_NODES nodes and starts none."""
 
-    def nodes(self, n=3):
-        nodes = StaticNodes(n, STATIC_BASE_PORT)
+    def nodes(self, n=3, start=True):
+        nodes = StaticNodes(n, STATIC_BASE_PORT, start)
         self.addCleanup(nodes.close)
         return nodes
 
     def static_cluster(self, cp_bin, nodes, **env):
-        if cp_bin == CP_FAST_STATIC_BIN and not os.path.exists(cp_bin):
-            self.skipTest(f'{cp_bin} not built (make FAST=1)')
         c = self.cluster(KV_CP_NODES=nodes.env(), **env)
         if 'KV_CP_INITIAL_NODES' not in env:
             # Default: the count of KV_CP_NODES.
@@ -523,6 +566,7 @@ class StaticDriverTest(ClusterTest):
             nodes.ports[node_id - 1], method, path, body)
         return c
 
+    @needs('consistency')
     def test_cp_routes_to_listed_nodes(self):
         nodes = self.nodes()
         c = self.static_cluster(CP_STATIC_BIN, nodes, KV_CP_REPLICAS=2)
@@ -541,15 +585,45 @@ class StaticDriverTest(ClusterTest):
         self.assertTrue(all(dumps[n]['k0'][2] for n in dumps if 'k0' in dumps[n]))
         self.assertTrue(all(dumps[n]['k1'][0] == 'v1' for n in dumps if 'k1' in dumps[n]))
 
+    @needs('fault_tolerance')
     def test_dead_node_is_taken_back_once_it_runs_again(self):
         nodes = self.nodes()
         c = self.static_cluster(CP_STATIC_BIN, nodes, KV_CP_REPLICAS=2)
         c.start(wait_nodes=3)
+        self.assertEqual(c.req('GET', '/_cp/health')[0], 200)
         nodes.kill(3)
         wait_for(lambda: c.nodes()[3]['state'] != 'ACTIVE', 10, 'node 3 not ACTIVE')
+        self.assertEqual(c.req('GET', '/_cp/health')[0], 503)
         nodes.start(3)
         c.wait_active(3, timeout=60)
+        self.assertEqual(c.req('GET', '/_cp/health')[0], 200)
         self.assertEqual(c.nodes()[3]['addr'], f'127.0.0.1:{nodes.ports[2]}')
+
+    def test_cp_answers_503_until_nodes_started_after_it_answer(self):
+        nodes = self.nodes(start=False)
+        c = self.static_cluster(CP_STATIC_BIN, nodes, KV_CP_REPLICAS=1)
+        c.start(wait_nodes=0)
+        wait_for(lambda: c.req('GET', '/_cp/health')[0] == 503, 10, 'cp listening, not ready')
+        self.assertEqual(c.req('GET', '/k')[0], 503)
+        time.sleep(1)
+        for node_id in (1, 2, 3):
+            nodes.start(node_id)
+        wait_for(lambda: c.req('GET', '/_cp/health')[:2] == (200, 'ok\n'), 30, 'cp ready')
+        self.assertEqual([n['state'] for n in c.nodes().values()], ['ACTIVE'] * 3)
+        self.assertEqual(c.put('k', 'v'), 200)
+        self.assertEqual(c.get('k'), 'v')
+
+    def test_cp_exits_naming_a_listed_node_that_does_not_answer(self):
+        nodes = self.nodes(2)
+        unused = STATIC_BASE_PORT + 9
+        c = self.cluster(KV_CP_NODES=f'{nodes.env()},127.0.0.1:{unused}', KV_CP_REPLICAS=1,
+                         KV_CP_START_TIMEOUT_MS=1000)
+        del c.env['KV_CP_INITIAL_NODES']
+        c.bin = CP_STATIC_BIN
+        c.start(wait_nodes=0)
+        self.assertNotEqual(c.proc.wait(20), 0)
+        self.assertIn(f'node 3 (127.0.0.1:{unused})', c.stderr())
+        self.assertNotIn('node 1 (', c.stderr())
 
     def test_cp_refuses_more_nodes_than_listed(self):
         nodes = self.nodes(2)
@@ -558,11 +632,11 @@ class StaticDriverTest(ClusterTest):
         self.assertEqual(c.proc.wait(10), 1)
         self.assertIn('KV_CP_NODES', c.stderr())
 
-    def test_fast_cp_routes_to_listed_nodes(self):
+    @needs_off('consistency')
+    def test_without_consistency_each_key_is_on_one_listed_node(self):
         nodes = self.nodes()
-        c = self.static_cluster(CP_FAST_STATIC_BIN, nodes)
-        c.start(wait_nodes=0)
-        wait_for(lambda: len(c.nodes()) == 3, 20, 'FAST cp up')
+        c = self.static_cluster(CP_STATIC_BIN, nodes, KV_CP_REPLICAS=1)
+        c.start(wait_nodes=3)
         for i in range(30):
             self.assertEqual(c.put(f'k{i}', f'v{i}'), 200)
         self.assertEqual(c.get('k1'), 'v1')
@@ -573,6 +647,131 @@ class StaticDriverTest(ClusterTest):
             holders = [n for n in dumps if f'k{i}' in dumps[n]]
             self.assertEqual(len(holders), 1, f'k{i} on {holders}')
         self.assertTrue(all(len(d) > 0 for d in dumps.values()), 'a node got no keys')
+
+
+    @needs_off('consistency')
+    @needs('fault_tolerance', 'persistence')
+    def test_without_consistency_the_keys_of_a_dead_node_answer_503_until_it_runs_again(self):
+        nodes = self.nodes()
+        c = self.static_cluster(CP_STATIC_BIN, nodes, KV_CP_REPLICAS=1, KV_SYNC_ACK=1)
+        c.start(wait_nodes=3)
+        for i in range(30):
+            self.assertEqual(c.put(f'k{i}', f'v{i}'), 200)
+        on_3 = set(c.dump(3))
+        self.assertTrue(on_3, 'node 3 got no keys')
+        nodes.kill(3)
+        # DEAD, then SPAWNING while cp retries its address: either way it takes no keys.
+        wait_for(lambda: c.nodes()[3]['state'] not in ('ACTIVE', 'SUSPECT'), 10, 'node 3 down')
+        for i in range(30):
+            status, _, headers = c.req('GET', f'/k{i}')
+            self.assertEqual(status, 503 if f'k{i}' in on_3 else 200, f'k{i}')
+            if status == 503:
+                self.assertEqual(headers.get('retry-after'), '1')
+        nodes.start(3)
+        c.wait_active(3, timeout=60)
+        for i in range(30):
+            self.assertEqual(c.get(f'k{i}'), f'v{i}')
+
+
+class FlagsTest(ClusterTest):
+    """What each feature flag (DISABLE_LOGGING, _CONSISTENCY, _FAULT_TOLERANCE) changes."""
+
+    def test_request_log_follows_the_logging_flag(self):
+        c = self.cluster().start()
+        self.assertEqual(c.put('logged', 'v'), 200)
+        node_log = os.path.join(c.env['KV_CP_NODE_DIR'], 'node-1', 'kv.log')
+
+        def node_logged():
+            with open(node_log) as f:
+                return 'POST /logged 200' in f.read()
+        if 'logging' in OFF:
+            time.sleep(0.5)
+            self.assertFalse(node_logged())
+        else:
+            wait_for(node_logged, 10, 'node request log')
+        c.stop()
+        with open(c.env['KV_CP_LOG_PATH']) as f:
+            cp_log = f.read()
+        self.assertEqual('POST /logged 200' in cp_log, 'logging' not in OFF, cp_log)
+
+    @needs_off('consistency')
+    def test_without_consistency_cp_has_no_ring_and_adds_no_node(self):
+        c = self.cluster(KV_CP_INITIAL_NODES=2, KV_CP_MAX_NODES=3).start()
+        self.assertEqual(c.req('GET', '/_cp/ring')[0], 404)
+        self.assertEqual(c.req('POST', '/_cp/nodes')[0], 409)
+        self.assertEqual(c.migration(), {'phase': 'IDLE', 'target': None})
+
+    @needs_off('fault_tolerance')
+    def test_without_fault_tolerance_cp_adds_no_node(self):
+        c = self.cluster(KV_CP_MAX_NODES=2).start()
+        self.assertEqual(c.req('POST', '/_cp/nodes')[0], 409)
+        self.assertEqual(len(c.nodes()), 1)
+
+    @needs_off('fault_tolerance')
+    def test_without_fault_tolerance_cp_keeps_no_database_and_dead_nodes_stay_active(self):
+        replicas = 1 if 'consistency' in OFF else 3
+        c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=replicas).start()
+        c.kill_node(2)
+        # Five probe intervals: a build with probes would see node 2 fail.
+        time.sleep(0.5)
+        self.assertEqual({i: n['state'] for i, n in c.nodes().items()},
+                         {1: 'ACTIVE', 2: 'ACTIVE', 3: 'ACTIVE'})
+        self.assertFalse(os.path.exists(c.env['KV_CP_DB_PATH']))
+
+    @needs('consistency')
+    @needs_off('fault_tolerance')
+    def test_without_fault_tolerance_quorum_ops_go_on_with_a_dead_replica(self):
+        c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3).start()
+        c.kill_node(3)
+        for i in range(20):
+            self.assertEqual(c.put(f'k{i}', f'v{i}'), 200)
+        for i in range(20):
+            self.assertEqual(c.get(f'k{i}'), f'v{i}')
+        self.assertEqual(c.delete('k0'), 200)
+        self.assertEqual(c.get('k0'), 404)
+
+    @needs_off('consistency', 'fault_tolerance')
+    def test_without_consistency_and_fault_tolerance_only_a_dead_nodes_keys_fail(self):
+        c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=1, KV_SYNC_ACK=1).start()
+        for i in range(30):
+            self.assertEqual(c.put(f'k{i}', f'v{i}'), 200)
+        on_2 = set(c.dump(2))
+        self.assertTrue(on_2, 'node 2 got no keys')
+        c.kill_node(2)
+        for i in range(30):
+            want = 503 if f'k{i}' in on_2 else f'v{i}'
+            self.assertEqual(c.get(f'k{i}'), want, f'k{i}')
+
+    @needs('consistency', 'fault_tolerance')
+    @needs_off('persistence')
+    def test_without_persistence_a_respawned_node_gets_its_keys_back_by_repair(self):
+        c = self.cluster(KV_CP_INITIAL_NODES=2, KV_CP_REPLICAS=2, KV_CP_READ_QUORUM=1,
+                         KV_CP_WRITE_QUORUM=2).start()
+        for i in range(20):
+            self.assertEqual(c.put(f'k{i}', f'v{i}'), 200)
+        c.kill_node(1)
+        wait_for(lambda: c.nodes()[1]['state'] != 'ACTIVE', 10, 'node 1 not ACTIVE')
+        c.wait_active(2, 30)
+        self.assertEqual({k: v[0] for k, v in c.dump(1).items()}, {f'k{i}': f'v{i}' for i in range(20)})
+
+    @needs('fault_tolerance')
+    @needs_off('consistency', 'persistence')
+    def test_without_persistence_and_consistency_a_respawned_node_starts_empty(self):
+        c = self.cluster(KV_CP_REPLICAS=1).start()
+        for i in range(5):
+            self.assertEqual(c.put(f'k{i}', f'v{i}'), 200)
+        c.kill_node(1)
+        wait_for(lambda: c.nodes()[1]['state'] != 'ACTIVE', 10, 'node 1 not ACTIVE')
+        c.wait_active(1, 30)
+        for i in range(5):
+            self.assertEqual(c.get(f'k{i}'), 404)
+
+    @needs_off('fault_tolerance')
+    def test_without_fault_tolerance_cp_exits_when_a_node_does_not_answer(self):
+        c = self.cluster(KV_CP_NODE_BIN='/bin/false', KV_CP_START_TIMEOUT_MS=1000)
+        c.start(wait_nodes=0)
+        self.assertNotEqual(c.proc.wait(20), 0)
+        self.assertIn('did not answer within', c.stderr())
 
 
 class Writer(threading.Thread):
@@ -629,6 +828,7 @@ def check_invariants(test, c, expected, deleted, replicas):
         test.assertEqual(len(rows), min(replicas, len(ring)), f'{key} on {len(rows)} nodes')
 
 
+@needs('consistency', 'fault_tolerance')
 class JoinTest(ClusterTest):
     def test_manual_join_moves_keys_without_losing_writes(self):
         c = self.cluster(KV_CP_MAX_NODES=2).start()
@@ -686,6 +886,7 @@ class JoinTest(ClusterTest):
         self.assertEqual(len(c.nodes()), 1)
 
 
+@needs('consistency', 'fault_tolerance')
 class RestartTest(ClusterTest):
     def test_cp_restart_keeps_nodes_and_data(self):
         c = self.cluster(KV_CP_INITIAL_NODES=2, KV_CP_REPLICAS=2).start()
@@ -778,6 +979,7 @@ class History(threading.Thread):
             time.sleep(0.03)
 
 
+@needs('consistency', 'fault_tolerance')
 class LinearizabilityTest(ClusterTest):
     def test_checker_rejects_a_stale_read(self):
         self.assertTrue(linearizable([(0, 1, 'put', 'a', None), (2, 3, 'get', None, 'a')]))
@@ -835,6 +1037,7 @@ def wait_settled(c, count):
     wait_for(lambda: settled() and (time.sleep(0.5) or settled()), 90, 'cluster settles')
 
 
+@needs('consistency', 'fault_tolerance')
 class FaultMatrixTest(ClusterTest):
     """A join with a node or cp killed when a phase starts keeps every invariant."""
 
@@ -892,11 +1095,16 @@ def add_matrix():
             for victim in ('target', 'cp') + tuple(str(n) for n in range(1, replicas + 1)):
                 def case(self, r=replicas, p=phase, v=victim):
                     self.run_case(r, p, v)
+                if replicas == 1 and victim != 'cp':
+                    # The only replica dies: its keys survive only on disk.
+                    case = needs('persistence')(case)
                 setattr(FaultMatrixTest, f'test_rf{replicas}_{phase.lower()}_{victim}', case)
         for phase in ('RESPAWN', 'REPAIR'):
             for victim in ('target', 'cp'):
                 def case(self, r=replicas, p=phase, v=victim):
                     self.run_repair_case(r, p, v)
+                if replicas == 1:
+                    case = needs('persistence')(case)
                 setattr(FaultMatrixTest, f'test_repair_rf{replicas}_{phase.lower()}_{victim}', case)
 
 

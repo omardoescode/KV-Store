@@ -47,6 +47,11 @@ typedef struct {
   int probe_interval_ms;
   int probe_fails;
   int forward_timeout_ms;
+  /**
+   * Time the initial nodes get to answer their health check at start before cp exits (static
+   * driver, and every driver in a build without fault tolerance).
+   */
+  int start_timeout_ms;
   /** Docker image of a storage node (Docker driver). */
   const char *node_image;
   /** A node listens on 127.0.0.1:(node_base_port + id) (process driver). */

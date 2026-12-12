@@ -1,4 +1,5 @@
 #include "kv_store.h"
+#include "config/features.h"
 #include "hashmap/hashmap.h"
 #include "keypos/keypos.h"
 #include <errno.h>
@@ -127,8 +128,17 @@ static void change_free_all(change *c) {
   }
 }
 
-/** Append c to the queue. Call with mu held. */
+/** True when max_pending changes wait for the database; never without persistence. */
+static bool pending_full(const kv_store *store) {
+  return (bool)(KV_PERSISTENCE && store->queued + store->in_batch >= store->max_pending);
+}
+
+/** Append c to the queue; without persistence free it. Call with mu held. */
 static void enqueue(kv_store *store, change *c) {
+  if (!KV_PERSISTENCE) {
+    free(c);
+    return;
+  }
   store->last_seq++;
   *store->tail = c;
   store->tail = &c->next;
@@ -524,6 +534,11 @@ kv_store *kv_store_new(const kv_store_options *opt, logger log) {
   if (!store->map) {
     goto fail;
   }
+  if (!KV_PERSISTENCE) {
+    // Memory only: no database, no writer thread; db_path is ignored.
+    (void)db_path;
+    return store;
+  }
   if (sqlite3_open(db_path, &store->db) != SQLITE_OK ||
       sqlite3_exec(store->db,
                    "PRAGMA journal_mode=WAL;"
@@ -578,7 +593,9 @@ int kv_store_free(kv_store *store) {
   store->stop = true;
   pthread_cond_signal(&store->wake);
   pthread_mutex_unlock(&store->mu);
-  pthread_join(store->writer, NULL);
+  if (KV_PERSISTENCE) {
+    pthread_join(store->writer, NULL);
+  }
 
   int status = store->dropped ? -1 : 0;
   fire_waiters(store, UINT64_MAX);
@@ -622,6 +639,9 @@ int kv_store_read(kv_store *store, const char *key, kv_record *out) {
  */
 static int store_entry(kv_store *store, const char *key, const vstamp *stamp, int64_t deleted,
                        const void *value, size_t value_len) {
+  if (!KV_PERSISTENCE) {
+    return map_put(store->map, key, stamp, deleted, value, value_len);
+  }
   change *c = change_new(key, value, value_len, stamp, deleted);
   if (!c || map_put(store->map, key, stamp, deleted, value, value_len) != 0) {
     free(c);
@@ -630,8 +650,6 @@ static int store_entry(kv_store *store, const char *key, const vstamp *stamp, in
   enqueue(store, c);
   return 0;
 }
-
-#ifndef KV_FAST
 
 typedef enum {
   /** max_pending changes wait; the map is unchanged. */
@@ -661,7 +679,7 @@ static apply_result apply(kv_store *store, const char *key, const void *value, s
   size_t old_len = 0;
   pthread_mutex_lock(&store->mu);
   apply_result status = APPLY_FULL;
-  if (store->queued + store->in_batch < store->max_pending) {
+  if (!pending_full(store)) {
     int found = map_get(store->map, key, &old, &old_deleted, &old_value, &old_len);
     int pick = found == 1 ? vstamp_pick(stamp, &old, &winner) : 0;
     if (found < 0) {
@@ -685,36 +703,19 @@ static apply_result apply(kv_store *store, const char *key, const void *value, s
   return status;
 }
 
-int kv_store_put(kv_store *store, const char *key, const void *value, size_t value_len,
-                 const vstamp *stamp) {
-  apply_result rc = apply(store, key, value, value_len, stamp, 0);
-  return rc == APPLY_FULL || rc == APPLY_ERROR ? rc : 0;
-}
+// Without consistency (KV_NO_CONSISTENCY): one replica and no clocks. The last write wins, and a
+// delete removes the key at once: with no replicas to repair, a tombstone has no use. Stamps are
+// ignored and stored empty.
 
-int kv_store_del(kv_store *store, const char *key, const vstamp *stamp) {
-  apply_result rc = apply(store, key, NULL, 0, stamp, now_ms());
-  return rc == APPLY_LOST ? APPLY_REPLACED : rc;
-}
-#else // KV_FAST
-
-// FAST build (make FAST=1): one replica and no clocks. The last write wins, and a delete removes
-// the key at once: with no replicas to repair, a tombstone has no use. Stamps are ignored and
-// stored empty.
-
-int kv_store_put(kv_store *store, const char *key, const void *value, size_t value_len,
-                 const vstamp *stamp) {
-  (void)stamp;
+static int put_last_wins(kv_store *store, const char *key, const void *value, size_t value_len) {
   static const vstamp none = {0};
   pthread_mutex_lock(&store->mu);
-  int rc = store->queued + store->in_batch >= store->max_pending
-               ? -2
-               : store_entry(store, key, &none, 0, value, value_len);
+  int rc = pending_full(store) ? -2 : store_entry(store, key, &none, 0, value, value_len);
   pthread_mutex_unlock(&store->mu);
   return rc;
 }
 
-int kv_store_del(kv_store *store, const char *key, const vstamp *stamp) {
-  (void)stamp;
+static int del_last_wins(kv_store *store, const char *key) {
   vstamp old;
   int64_t deleted = 0;
   // A tombstone can only come from a database of the default build: it counts as no value.
@@ -726,7 +727,22 @@ int kv_store_del(kv_store *store, const char *key, const vstamp *stamp) {
   return rc == 1 && deleted ? 0 : rc;
 }
 
-#endif // KV_FAST
+int kv_store_put(kv_store *store, const char *key, const void *value, size_t value_len,
+                 const vstamp *stamp) {
+  if (!KV_CONSISTENCY) {
+    return put_last_wins(store, key, value, value_len);
+  }
+  apply_result rc = apply(store, key, value, value_len, stamp, 0);
+  return rc == APPLY_FULL || rc == APPLY_ERROR ? rc : 0;
+}
+
+int kv_store_del(kv_store *store, const char *key, const vstamp *stamp) {
+  if (!KV_CONSISTENCY) {
+    return del_last_wins(store, key);
+  }
+  apply_result rc = apply(store, key, NULL, 0, stamp, now_ms());
+  return rc == APPLY_LOST ? APPLY_REPLACED : rc;
+}
 
 int kv_store_remove(kv_store *store, const char *key) {
   static const vstamp none = {0};
@@ -736,8 +752,7 @@ int kv_store_remove(kv_store *store, const char *key) {
   }
   c->remove = true;
   pthread_mutex_lock(&store->mu);
-  int status =
-      store->queued + store->in_batch >= store->max_pending ? -2 : hashmap_del(store->map, key);
+  int status = pending_full(store) ? -2 : hashmap_del(store->map, key);
   if (status == 1) {
     enqueue(store, c);
   }
@@ -748,7 +763,88 @@ int kv_store_remove(kv_store *store, const char *key) {
   return status;
 }
 
+/** An entry of the map copied out for a dump without persistence. */
+typedef struct {
+  char *key;
+  void *raw;
+  size_t raw_len;
+} mem_row;
+
+typedef struct {
+  const char *after;
+  mem_row *rows;
+  size_t count;
+  size_t cap;
+} mem_rows;
+
+static int collect_after(const char *key, size_t key_len, const void *val, size_t val_len,
+                         void *arg) {
+  mem_rows *m = arg;
+  if (strcmp(key, m->after) <= 0) {
+    return 0;
+  }
+  if (m->count == m->cap) {
+    size_t cap = m->cap ? m->cap * 2 : 64;
+    mem_row *grown = realloc(m->rows, cap * sizeof(*grown));
+    if (!grown) {
+      return -1;
+    }
+    m->rows = grown;
+    m->cap = cap;
+  }
+  mem_row *r = &m->rows[m->count];
+  r->key = strndup(key, key_len);
+  r->raw = malloc(val_len ? val_len : 1);
+  if (!r->key || !r->raw) {
+    free(r->key);
+    free(r->raw);
+    return -1;
+  }
+  memcpy(r->raw, val, val_len);
+  r->raw_len = val_len;
+  m->count++;
+  return 0;
+}
+
+static int by_row_key(const void *a, const void *b) {
+  return strcmp(((const mem_row *)a)->key, ((const mem_row *)b)->key);
+}
+
+/** kv_store_dump without persistence: the entries of the map, in key order. */
+static int dump_memory(kv_store *store, const char *after, size_t limit, kv_dump_fn fn, void *ctx) {
+  mem_rows m = {after, NULL, 0, 0};
+  pthread_mutex_lock(&store->mu);
+  int rc = hashmap_foreach(store->map, collect_after, &m) == 0 ? 0 : -1;
+  pthread_mutex_unlock(&store->mu);
+  if (m.count) {
+    qsort(m.rows, m.count, sizeof(*m.rows), by_row_key);
+  }
+  int count = 0;
+  for (size_t i = 0; rc == 0 && i != m.count && (size_t)count != limit; i++) {
+    kv_dump_row row = {.key = m.rows[i].key};
+    int64_t deleted = 0;
+    size_t at = 0;
+    rc = decode_entry(m.rows[i].raw, m.rows[i].raw_len, &row.stamp, &deleted, &at) == 0 ? 0 : -1;
+    if (rc == 0) {
+      row.value = (const char *)m.rows[i].raw + at;
+      row.value_len = m.rows[i].raw_len - at;
+      row.deleted = deleted != 0;
+      rc = fn(ctx, &row) == 0 ? 0 : -1;
+      count++;
+    }
+  }
+  for (size_t i = 0; i != m.count; i++) {
+    free(m.rows[i].key);
+    free(m.rows[i].raw);
+  }
+  free(m.rows);
+  return rc == 0 ? count : -1;
+}
+
 int kv_store_dump(kv_store *store, const char *after, size_t limit, kv_dump_fn fn, void *ctx) {
+  if (!KV_PERSISTENCE) {
+    return dump_memory(store, after, limit, fn, ctx);
+  }
   pthread_mutex_lock(&store->reader_mu);
   sqlite3_stmt *stmt = store->dump;
   int rc = sqlite3_bind_text(stmt, 1, after, -1, SQLITE_STATIC);
@@ -885,7 +981,7 @@ int kv_store_purge(kv_store *store, const uint64_t *ends, const bool *purge, siz
     vstamp stamp;
     int64_t deleted = 0;
     pthread_mutex_lock(&store->mu);
-    if (c && store->queued + store->in_batch < store->max_pending &&
+    if (c && !pending_full(store) &&
         map_get(store->map, p.keys[i], &stamp, &deleted, NULL, NULL) == 1 &&
         purgeable(&p, p.keys[i], strlen(p.keys[i]), &stamp, deleted) &&
         hashmap_del(store->map, p.keys[i]) == 1) {

@@ -13,12 +13,8 @@
  * Called from the controller thread only.
  */
 
-#ifdef KV_FAST
 // Room for "unix:" and a socket path (sun_path: 108 bytes), see KV_CP_NODE_UDS.
 enum { DRIVER_ADDR_LEN = 128 };
-#else
-enum { DRIVER_ADDR_LEN = 64 };
-#endif
 
 typedef struct {
   int id;

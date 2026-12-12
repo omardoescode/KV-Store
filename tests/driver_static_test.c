@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "cp/driver.h"
+#include "cp/node_client.h"
 
 static void no_log(void *ctx, log_level level, const char *fmt, ...) {
   (void)ctx;
@@ -12,6 +13,25 @@ static void no_log(void *ctx, log_level level, const char *fmt, ...) {
 }
 
 static const logger quiet = {no_log, NULL};
+
+// node_health of the nodes: "127.0.0.1:7002" answers once asked late_calls times; down never.
+static const char *down;
+static int late_calls;
+static int health_calls;
+
+bool node_health(const char *addr) {
+  health_calls++;
+  if (down && strcmp(addr, down) == 0) {
+    return false;
+  }
+  return strcmp(addr, "127.0.0.1:7002") != 0 || health_calls > late_calls;
+}
+
+static void health(const char *down_addr, int late) {
+  down = down_addr;
+  late_calls = late;
+  health_calls = 0;
+}
 
 static int init_with(const char *nodes) {
   cp_config cfg = {.nodes = nodes};
@@ -112,6 +132,29 @@ static void test_stop_and_fault_point_do_nothing(void) {
   printf("  test_stop_and_fault_point_do_nothing OK\n");
 }
 
+static void test_init_waits_until_every_initial_node_answers(void) {
+  health(NULL, 3);
+  cp_config cfg = {
+      .nodes = "127.0.0.1:7001,127.0.0.1:7002", .initial_nodes = 2, .start_timeout_ms = 5000};
+  assert(driver_init(&cfg, quiet) == 0);
+  assert(health_calls > 3);
+  printf("  test_init_waits_until_every_initial_node_answers OK\n");
+}
+
+static void test_init_fails_when_an_initial_node_does_not_answer_in_time(void) {
+  health("127.0.0.1:7002", 0);
+  cp_config cfg = {
+      .nodes = "127.0.0.1:7001,127.0.0.1:7002", .initial_nodes = 2, .start_timeout_ms = 300};
+  assert(driver_init(&cfg, quiet) == -1);
+  driver_node out[4];
+  assert(driver_list(out, 4) == 0);
+  // Only the initial nodes must answer.
+  cfg.initial_nodes = 1;
+  health("127.0.0.1:7002", 0);
+  assert(driver_init(&cfg, quiet) == 0);
+  printf("  test_init_fails_when_an_initial_node_does_not_answer_in_time OK\n");
+}
+
 int main(void) {
   printf("driver_static tests:\n");
   test_spawn_gives_the_numeric_address_of_each_entry();
@@ -122,6 +165,8 @@ int main(void) {
   test_more_than_the_max_node_count_is_rejected();
   test_a_failed_init_leaves_no_nodes();
   test_stop_and_fault_point_do_nothing();
+  test_init_waits_until_every_initial_node_answers();
+  test_init_fails_when_an_initial_node_does_not_answer_in_time();
   printf("all driver_static tests passed\n");
   return 0;
 }

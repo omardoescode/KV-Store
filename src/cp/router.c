@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "config/features.h"
 #include "cp/fwd.h"
 #include "vclock/vclock.h"
 #include "vclock/vstamp_json.h"
@@ -174,7 +175,9 @@ static void respond(op *o, int status, const char *body, size_t len) {
     header = &retry;
   }
   http_resume(o->d, status, header, header ? 1 : 0, body, len);
-  o->log->log(o->log->ctx, LOG_INFO, "%s %s %d", kind_names[o->kind], o->path, status);
+  if (KV_LOGGING) {
+    o->log->log(o->log->ctx, LOG_INFO, "%s %s %d", kind_names[o->kind], o->path, status);
+  }
   o->responded = true;
   keys_leave(o);
 }
@@ -525,119 +528,11 @@ static void delete_handler(http_response *w, const http_request *r, void *arg) {
   handle_key(w, r, OP_DELETE);
 }
 
-static void write_json(http_response *w, int status, json_node *root) {
-  size_t len = 0;
-  char *bytes = root ? json_to_bytes(root, &len) : NULL;
-  if (!bytes) {
-    http_write(w, 500, NULL, 0);
-    return;
-  }
-  http_set_header(w, HTTP_STR("content-type"), HTTP_STR("application/json"));
-  http_write(w, status, bytes, len);
-  free(bytes);
-}
-
-static void nodes_handler(http_response *w, const http_request *r, void *arg) {
-  (void)r;
-  (void)arg;
-  cluster_view *v = malloc(sizeof(*v));
-  if (!v) {
-    http_write(w, 500, NULL, 0);
-    return;
-  }
-  cluster_snapshot(ctx_storage.c, v);
-  json_builder *b = json_builder_new();
-  json_node *root = json_new_obj(b);
-  json_node *arr = json_new_arr(b);
-  bool ok = json_put(b, root, "nodes", arr);
-  for (int id = 1; ok && id <= CLUSTER_MAX_NODES; id++) {
-    const cluster_node *n = &v->nodes[id];
-    if (!n->exists) {
-      continue;
-    }
-    json_node *item = json_new_obj(b);
-    const char *state = node_state_name(n->sm.state);
-    ok = (bool)(json_put(b, item, "id", json_new_int(b, id)) &&
-                json_put(b, item, "addr", json_new_str(b, n->addr, strlen(n->addr))) &&
-                json_put(b, item, "state", json_new_str(b, state, strlen(state))) &&
-                json_put(b, item, "in_ring", json_new_bool(b, n->in_ring)) && json_push(arr, item));
-  }
-  free(v);
-  write_json(w, 200, ok ? root : NULL);
-  json_builder_free(b);
-}
-
-static void ring_handler(http_response *w, const http_request *r, void *arg) {
-  (void)r;
-  (void)arg;
-  cluster_view *v = malloc(sizeof(*v));
-  if (!v) {
-    http_write(w, 500, NULL, 0);
-    return;
-  }
-  cluster_snapshot(ctx_storage.c, v);
-  json_builder *b = json_builder_new();
-  json_node *root = json_new_obj(b);
-  json_node *arr = json_new_arr(b);
-  bool ok = true;
-  for (int id = 1; ok && id <= CLUSTER_MAX_NODES; id++) {
-    if (v->nodes[id].exists && v->nodes[id].in_ring) {
-      ok = json_push(arr, json_new_int(b, id));
-    }
-  }
-  free(v);
-  ok = (bool)(ok && json_put(b, root, "nodes", arr) &&
-              json_put(b, root, "vnodes", json_new_int(b, ctx_storage.cfg->vnodes)) &&
-              json_put(b, root, "replicas", json_new_int(b, ctx_storage.cfg->replicas)));
-  write_json(w, 200, ok ? root : NULL);
-  json_builder_free(b);
-}
-
-static void migration_handler(http_response *w, const http_request *r, void *arg) {
-  (void)r;
-  (void)arg;
-  cluster_view *v = malloc(sizeof(*v));
-  if (!v) {
-    http_write(w, 500, NULL, 0);
-    return;
-  }
-  cluster_snapshot(ctx_storage.c, v);
-  mig_phase phase = v->phase;
-  int target = v->target;
-  free(v);
-  json_builder *b = json_builder_new();
-  json_node *root = json_new_obj(b);
-  const char *name = mig_phase_name(phase);
-  bool ok =
-      (bool)(json_put(b, root, "phase", json_new_str(b, name, strlen(name))) &&
-             json_put(b, root, "target", target ? json_new_int(b, target) : json_new_null(b)));
-  write_json(w, 200, ok ? root : NULL);
-  json_builder_free(b);
-}
-
-/** POST /_cp/nodes: ask the controller to add one node; 409 at KV_CP_MAX_NODES. */
-static void add_node_handler(http_response *w, const http_request *r, void *arg) {
-  (void)r;
-  (void)arg;
-  if (!cluster_request_add(ctx_storage.c)) {
-    static const char message[] = "KV_CP_MAX_NODES reached\n";
-    http_write(w, 409, message, sizeof(message) - 1);
-    return;
-  }
-  static const char body[] = "{\"queued\":true}";
-  http_set_header(w, HTTP_STR("content-type"), HTTP_STR("application/json"));
-  http_write(w, 202, body, sizeof(body) - 1);
-}
-
 void cp_router_register(http_server *server, cluster *c, const cp_config *cfg, logger *log) {
   ctx_storage = (route_ctx){c, cfg, log};
   http_handle(server, HTTP_GET, "/{key}", get_handler, NULL);
   http_handle(server, HTTP_POST, "/{key}", post_handler, NULL);
   http_handle(server, HTTP_DELETE, "/{key}", delete_handler, NULL);
-  http_handle(server, HTTP_GET, "/_cp/nodes", nodes_handler, NULL);
-  http_handle(server, HTTP_POST, "/_cp/nodes", add_node_handler, NULL);
-  http_handle(server, HTTP_GET, "/_cp/ring", ring_handler, NULL);
-  http_handle(server, HTTP_GET, "/_cp/migration", migration_handler, NULL);
   http_on_worker_exit(server, fwd_thread_free);
 }
 void cp_router_free(void) {

@@ -2,7 +2,7 @@
 // 127.0.0.1:(KV_CP_NODE_BASE_PORT + id), with its data in KV_CP_NODE_DIR/node-<id>/.
 // KV_CP_FAULT="<phase>:<victim>" kills a node (victim = id, or "target") or cp ("cp") when the
 // phase starts.
-// FAST build: KV_CP_NODE_UDS=1 puts each node on the Unix socket KV_CP_NODE_DIR/node-<id>/kv.sock
+// KV_CP_NODE_UDS=1 (opt-in) puts each node on the Unix socket KV_CP_NODE_DIR/node-<id>/kv.sock
 // instead of TCP, to skip loopback TCP and its netfilter hooks when cp and nodes share a host.
 #include <errno.h>
 #include <fcntl.h>
@@ -38,10 +38,8 @@ int driver_init(const cp_config *cfg, logger log) {
     perror(node_dir);
     return -1;
   }
-#ifdef KV_FAST
   const char *uds = getenv("KV_CP_NODE_UDS");
   use_uds = (bool)(uds != NULL && strcmp(uds, "1") == 0);
-#endif
   // Children are reaped at once; liveness is checked with kill(pid, 0).
   (void)signal(SIGCHLD, SIG_IGN);
   return 0;

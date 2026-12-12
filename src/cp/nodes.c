@@ -6,6 +6,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "config/features.h"
 #include "cp/node_client.h"
 
 enum {
@@ -331,6 +332,10 @@ int ctl_anti_entropy(controller *ctl) { return sync_ring(ctl, 0); }
 /** Bring node id up to date with anti-entropy against its peers. Returns 0 or -1. */
 static int repair_node(controller *ctl, int id) {
   driver_fault_point("REPAIR", id);
+  if (!KV_CONSISTENCY) {
+    // The node is the only copy of its keys: no peer to repair it from.
+    return 0;
+  }
   // Writes that started before the node was REPAIRING did not go to it.
   if (cluster_drain(ctl->c, DRAIN_TIMEOUT_MS) != 0) {
     return -1;
@@ -549,10 +554,18 @@ static void load_nodes(controller *ctl, const stored_node *stored, int n, const 
   }
 }
 
-/** Adopt running nodes as the ring when cp has no state (cp.db was lost). */
+/**
+ * Adopt running nodes as the ring when cp has no state (cp.db was lost). A node that does not
+ * answer its health check starts DEAD: probes and respawn take it from there.
+ */
 static void adopt_nodes(controller *ctl, const driver_node *live, int n_live) {
   for (int i = 0; i != n_live; i++) {
-    (void)cluster_put_node(ctl->c, live[i].id, live[i].addr, (node_sm){NODE_ACTIVE, 0, true}, true);
+    bool up = node_health(live[i].addr);
+    node_sm sm = up ? (node_sm){NODE_ACTIVE, 0, true} : (node_sm){NODE_DEAD, 0, true};
+    if (!up) {
+      LOGF(ctl, LOG_WARN, "start: node %d at %s does not answer: DEAD", live[i].id, live[i].addr);
+    }
+    (void)cluster_put_node(ctl->c, live[i].id, live[i].addr, sm, true);
   }
 }
 

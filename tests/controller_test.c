@@ -1,3 +1,4 @@
+#include "config/features.h"
 #include "cp/controller.h"
 
 #include <assert.h>
@@ -252,8 +253,52 @@ static void test_a_replica_down_past_the_ttl_does_not_bring_a_deleted_key_back(v
   printf("  test_a_replica_down_past_the_ttl_does_not_bring_a_deleted_key_back OK\n");
 }
 
+static void test_new_cp_adopts_a_running_node_that_does_not_answer_as_dead(void) {
+  fake_reset();
+  for (int id = 1; id <= 3; id++) {
+    fake_start(id);
+  }
+  fake_hang(2);
+  world *w = calloc(1, sizeof(*w));
+  assert(w);
+  w->cfg = config(1);
+  w->store = cp_store_open(":memory:");
+  assert(w->store);
+  boot(w);
+  cluster_view *v = view(w);
+  assert(v->nodes[1].sm.state == NODE_ACTIVE && v->nodes[3].sm.state == NODE_ACTIVE);
+  assert(v->nodes[2].exists && v->nodes[2].sm.state == NODE_DEAD);
+  stop(w);
+  printf("  test_new_cp_adopts_a_running_node_that_does_not_answer_as_dead OK\n");
+}
+
+/** Without consistency (make DISABLE_CONSISTENCY=1): one copy per key, no repair and no join. */
+static void test_without_consistency_a_dead_node_comes_back_with_its_data_and_no_node_joins(void) {
+  world *w = start(1);
+  fake_put(3, "k1", "kept");
+  fake_kill(3);
+  for (int i = 0; i != 3; i++) {
+    controller_tick(w->ctl);
+  }
+  cluster_view *v = view(w);
+  assert(v->nodes[3].sm.state == NODE_ACTIVE && fake_running(3));
+  assert(is(fake_get(3, "k1"), "kept"));
+  assert(cluster_request_add(w->c));
+  controller_tick(w->ctl);
+  v = view(w);
+  assert(v->phase == MIG_IDLE && !v->nodes[4].exists && v->count == 3);
+  stop(w);
+  printf("  test_without_consistency_a_dead_node_comes_back_with_its_data_and_no_node_joins OK\n");
+}
+
 int main(void) {
   printf("controller tests:\n");
+  test_new_cp_adopts_a_running_node_that_does_not_answer_as_dead();
+  if (!KV_CONSISTENCY) {
+    test_without_consistency_a_dead_node_comes_back_with_its_data_and_no_node_joins();
+    printf("all controller tests passed\n");
+    return 0;
+  }
   test_join_moves_keys_to_the_new_node();
   test_dead_node_is_respawned_and_repaired();
   test_purge_retries_until_old_owner_drops_moved_keys();
