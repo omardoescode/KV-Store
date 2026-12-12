@@ -235,6 +235,13 @@ class ReplicationTest(ClusterTest):
         self.assertEqual(c.proc.wait(10), 1)
         self.assertIn('KV_CP_REPLICAS', c.stderr())
 
+    def test_cp_refuses_quorums_that_can_miss_acknowledged_writes(self):
+        c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=1,
+                         KV_CP_WRITE_QUORUM=2)
+        c.start(wait_nodes=0)
+        self.assertEqual(c.proc.wait(10), 1)
+        self.assertIn('must be > KV_CP_REPLICAS=3', c.stderr())
+
     def test_cp_exits_after_repeated_spawn_failures(self):
         c = self.cluster(KV_CP_NODE_BIN='/bin/false')
         c.start(wait_nodes=0)
@@ -243,6 +250,23 @@ class ReplicationTest(ClusterTest):
 
 
 class FailureTest(ClusterTest):
+    def test_read_waits_for_a_late_replica_before_returning_not_found(self):
+        c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=2,
+                         KV_CP_WRITE_QUORUM=2, KV_CP_FORWARD_TIMEOUT_MS=3000,
+                         KV_CP_PROBE_INTERVAL_MS=600000).start(wait_nodes=3)
+        row = {'key': 'k0', 'value': 'late', 'clock': '1:1:1700000000000',
+               'ts': 1700000000000, 'coord': 1, 'deleted': False}
+        self.assertEqual(c.node_req(1, 'POST', '/_internal/batch', {'items': [row]})[0], 200)
+        # k0's first two replicas are nodes 2 and 3; node 1 answers last.
+        pid = c.node_pids()[1]
+        os.kill(pid, signal.SIGSTOP)
+        resume = threading.Timer(0.5, os.kill, (pid, signal.SIGCONT))
+        resume.start()
+        try:
+            self.assertEqual(c.get('k0'), 'late')
+        finally:
+            resume.join()
+
     def test_reads_and_writes_go_on_when_a_replica_dies(self):
         c = self.cluster(KV_CP_INITIAL_NODES=3, KV_CP_REPLICAS=3, KV_CP_READ_QUORUM=2,
                          KV_CP_WRITE_QUORUM=2).start()
