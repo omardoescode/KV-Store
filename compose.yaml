@@ -1,53 +1,65 @@
-# The full system: `docker compose up --build`. Only cp runs from here; cp spawns the storage
-# nodes (kv-node-<id>, volume kv-data-<id>) on network kv-net. Nodes publish no host ports.
-# Feature flags: DISABLE_LOGGING=1 ... docker compose build (see README); both images get the
-# same flags from x-flags.
+# 3 storage nodes and the proxy (cp, static driver) on the host network.
+#   docker compose up -d --build --wait     # build, start, and wait until the proxy is ready
+#   docker compose down -v                  # stop and remove the data
+# Feature flags (see README.md): change them here or in the environment, e.g.
+#   DISABLE_PERSISTENCE=0 docker compose up -d --build --wait
+# Every service uses the same flags.
+
 x-flags: &flags
-  DISABLE_LOGGING: ${DISABLE_LOGGING:-}
-  DISABLE_CONSISTENCY: ${DISABLE_CONSISTENCY:-}
-  DISABLE_FAULT_TOLERANCE: ${DISABLE_FAULT_TOLERANCE:-}
-  DISABLE_PERSISTENCE: ${DISABLE_PERSISTENCE:-}
+  DISABLE_LOGGING: ${DISABLE_LOGGING:-1}
+  DISABLE_CONSISTENCY: ${DISABLE_CONSISTENCY:-1}
+  DISABLE_FAULT_TOLERANCE: ${DISABLE_FAULT_TOLERANCE:-1}
+  DISABLE_PERSISTENCE: ${DISABLE_PERSISTENCE:-1}
+
+x-node: &node
+  image: kv-storage
+  build:
+    context: .
+    dockerfile: Dockerfile.storage
+    args: *flags
+  network_mode: host
+  restart: unless-stopped
 
 services:
+  node-1:
+    <<: *node
+    environment:
+      KV_LISTEN_ADDR: 127.0.0.1:7901
+    volumes:
+      - data-1:/data
+  node-2:
+    <<: *node
+    environment:
+      KV_LISTEN_ADDR: 127.0.0.1:7902
+    volumes:
+      - data-2:/data
+  node-3:
+    <<: *node
+    environment:
+      KV_LISTEN_ADDR: 127.0.0.1:7903
+    volumes:
+      - data-3:/data
+
   cp:
+    image: kv-control
     build:
       context: .
       dockerfile: Dockerfile.control
       args: *flags
-    image: kv-control
-    ports:
-      - "7890:7890"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      - kv-cp-data:/data
-    networks:
-      - kv-net
-    restart: unless-stopped
+    command: ["kv-cp-static"]
+    network_mode: host
     environment:
-      KV_CP_INITIAL_NODES: ${KV_CP_INITIAL_NODES:-3}
-      KV_CP_MAX_NODES: ${KV_CP_MAX_NODES:-3}
-      KV_CP_REPLICAS: ${KV_CP_REPLICAS:-3}
-      KV_CP_READ_QUORUM: ${KV_CP_READ_QUORUM:-}
-      KV_CP_WRITE_QUORUM: ${KV_CP_WRITE_QUORUM:-}
-      KV_CP_SCALE_RPS: ${KV_CP_SCALE_RPS:-}
-      KV_SYNC_ACK: ${KV_SYNC_ACK:-0}
-    depends_on:
-      storage-image:
-        condition: service_completed_successfully
-
-  # Builds the kv-storage image that cp spawns; the container exits at once.
-  storage-image:
-    build:
-      context: .
-      dockerfile: Dockerfile.storage
-      args: *flags
-    image: kv-storage
-    entrypoint: ["true"]
-    restart: "no"
+      KV_CP_LISTEN_ADDR: 0.0.0.0:7890
+      KV_CP_NODES: 127.0.0.1:7901,127.0.0.1:7902,127.0.0.1:7903
+    depends_on: [node-1, node-2, node-3]
+    healthcheck:
+      # Healthy once all 3 nodes answer (GET /_cp/health is 200). The image has no curl.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/7890 && printf 'GET /_cp/health HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
 
 volumes:
-  kv-cp-data:
-
-networks:
-  kv-net:
-    name: kv-net
+  data-1:
+  data-2:
+  data-3:
