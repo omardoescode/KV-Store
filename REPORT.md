@@ -5,7 +5,8 @@
 - One Linux machine with a 16-core / 32-thread AMD desktop CPU. The proxy, the 3 storage nodes and the
   benchmark all ran on this machine, so requests between them use loopback, not a real network.
 - Build: `make DISABLE_LOGGING=1 DISABLE_CONSISTENCY=1 DISABLE_FAULT_TOLERANCE=1 DISABLE_PERSISTENCE=1`.
-- Benchmark: `instructor-provided/kv_bench.py` (adapted). Each worker writes its share of the keys
+- Benchmark: `instructor-provided/kv_bench.py` (adapted, through the proxy) and
+  `instructor-provided/kv_bench_direct.py` (no proxy hop). Each worker writes its share of the keys
   (SET phase), then reads them back and checks each value (GET phase). Every request is one GET or
   one POST.
 
@@ -22,6 +23,19 @@ All requests go through the proxy.
 | 16 (defaults: 10,000 keys per worker) | 144,387 | 165,608 | 154,271 | 0.099 ms | 0.00% |
 
 5,000 keys per worker and phase unless noted. No GET returned a wrong value.
+
+## Results: direct script (no proxy hop)
+
+`kv_bench_direct.py` sends each key straight to its node (`crc32(key) % 3`).
+
+| Workers | SET ops/s | GET ops/s | Total ops/s | Avg latency | Error rate |
+|---:|---:|---:|---:|---:|---:|
+| 3 | 50,081 | 62,957 | 55,785 | 0.053 ms | 0.00% |
+| 8 | 107,275 | 137,559 | 120,544 | 0.061 ms | 0.00% |
+| 16 | 169,905 | 206,161 | 186,285 | 0.083 ms | 0.00% |
+| 20 | 181,574 | 214,005 | 196,460 | 0.098 ms | 0.00% |
+
+5,000 keys per worker and phase. No GET returned a wrong value.
 
 ## Comparison: provided script, unchanged
 

@@ -9,7 +9,8 @@ Dockerfile.storage        Image of a storage node
 Dockerfile.control        Image of the proxy (control plane)
 Makefile                  Build (make, with DISABLE_* flags), tests (make test)
 instructor-provided/
-  kv_bench.py             The benchmark script (adapted for the 3-node cluster)
+  kv_bench.py             The benchmark script (adapted for the 3-node cluster), through the proxy
+  kv_bench_direct.py      The same benchmark, each key sent straight to its node (no proxy hop)
 src/
   main.c                  Storage node entry point
   kv/                     Storage node: key-value store and HTTP handlers
