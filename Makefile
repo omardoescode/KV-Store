@@ -15,6 +15,8 @@ TARGET := $(BUILD_DIR)/app
 # cp with the Docker driver (production) and with the process driver (tests).
 CP_TARGET := $(BUILD_DIR)/kv-cp
 CP_PROC_TARGET := $(BUILD_DIR)/kv-cp-proc
+# cp with the static driver: nodes run elsewhere, KV_CP_NODES lists them.
+CP_STATIC_TARGET := $(BUILD_DIR)/kv-cp-static
 COMPDB := $(BUILD_DIR)/compile_commands.json
 
 CFLAGS := -std=c17 \
@@ -67,9 +69,9 @@ DEP := $(SRC:src/%.c=$(BUILD_DIR)/%.d)
 
 FMT_FILES := $(ALL_SRC) $(wildcard src/*.h src/*/*.h tests/*.c)
 
-.PHONY: all clean distclean run test test-hashmap test-router test-log test-config test-kv-store test-vclock test-ring test-sm test-cluster test-resolve test-controller test-cp test-e2e test-shutdown memcheck bench bench-cluster format format-check lint lint-fix init
+.PHONY: all clean distclean run test test-hashmap test-router test-log test-config test-kv-store test-vclock test-ring test-sm test-cluster test-resolve test-driver-static test-controller test-cp test-e2e test-shutdown memcheck bench bench-cluster format format-check lint lint-fix init
 
-all: $(COMPDB) $(TARGET) $(if $(wildcard src/cp/main.c),$(CP_TARGET) $(CP_PROC_TARGET))
+all: $(COMPDB) $(TARGET) $(if $(wildcard src/cp/main.c),$(CP_TARGET) $(CP_PROC_TARGET) $(CP_STATIC_TARGET))
 
 $(COMPDB): Makefile $(SRC)
 	@mkdir -p $(dir $@)
@@ -92,6 +94,9 @@ $(CP_TARGET): $(CP_OBJ) $(BUILD_DIR)/cp/driver_docker.o $(YYJSON_OBJ) $(SIPHASH_
 
 $(CP_PROC_TARGET): $(CP_OBJ) $(BUILD_DIR)/cp/driver_process.o $(YYJSON_OBJ) $(SIPHASH_OBJ) $(H2O_LIB)
 	$(CC) $(CFLAGS) $(CP_OBJ) $(BUILD_DIR)/cp/driver_process.o $(LDLIBS) -o $@
+
+$(CP_STATIC_TARGET): $(CP_OBJ) $(BUILD_DIR)/cp/driver_static.o $(YYJSON_OBJ) $(SIPHASH_OBJ) $(H2O_LIB)
+	$(CC) $(CFLAGS) $(CP_OBJ) $(BUILD_DIR)/cp/driver_static.o $(LDLIBS) -o $@
 
 $(H2O_DIR)/CMakeLists.txt:
 	git submodule update --init --depth 1 $(H2O_DIR)
@@ -236,6 +241,17 @@ $(RESOLVE_TEST_BIN): $(RESOLVE_TEST_SRC) src/cp/resolve.h src/cp/driver.h
 test-resolve: $(RESOLVE_TEST_BIN)
 	./$(RESOLVE_TEST_BIN)
 
+DRIVER_STATIC_TEST_SRC := src/cp/driver_static.c src/cp/resolve.c src/config/config.c \
+                          tests/driver_static_test.c
+DRIVER_STATIC_TEST_BIN := $(BUILD_DIR)/driver_static_test
+
+$(DRIVER_STATIC_TEST_BIN): $(DRIVER_STATIC_TEST_SRC) src/cp/driver.h src/cp/resolve.h src/config/config.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DRIVER_STATIC_TEST_SRC) -o $@
+
+test-driver-static: $(DRIVER_STATIC_TEST_BIN)
+	./$(DRIVER_STATIC_TEST_BIN)
+
 CTL_TEST_SRC := src/cp/controller.c src/cp/nodes.c src/cp/cluster.c \
                 src/cp/ring.c src/keypos/keypos.c src/cp/sm.c src/cp/store.c src/vclock/vclock.c \
                 tests/node_client_fake.c tests/driver_fake.c \
@@ -249,15 +265,15 @@ $(CTL_TEST_BIN): $(CTL_TEST_SRC) $(wildcard src/cp/*.h) tests/cp_fake.h $(SIPHAS
 test-controller: $(CTL_TEST_BIN)
 	./$(CTL_TEST_BIN)
 
-TEST_BINS := $(VCLOCK_TEST_BIN) $(HM_TEST_BIN) $(RING_TEST_BIN) $(SM_TEST_BIN) $(CLUSTER_TEST_BIN) $(RESOLVE_TEST_BIN) $(CTL_TEST_BIN) $(ROUTER_TEST_BIN) $(LOG_TEST_BIN) $(CONFIG_TEST_BIN) $(KV_STORE_TEST_BIN)
+TEST_BINS := $(VCLOCK_TEST_BIN) $(HM_TEST_BIN) $(RING_TEST_BIN) $(SM_TEST_BIN) $(CLUSTER_TEST_BIN) $(RESOLVE_TEST_BIN) $(DRIVER_STATIC_TEST_BIN) $(CTL_TEST_BIN) $(ROUTER_TEST_BIN) $(LOG_TEST_BIN) $(CONFIG_TEST_BIN) $(KV_STORE_TEST_BIN)
 
-test-cp: $(TARGET) $(CP_PROC_TARGET)
+test-cp: $(TARGET) $(CP_PROC_TARGET) $(CP_STATIC_TARGET)
 	python3 tests/cp_test.py
 
 E2E_JOBS ?=
 E2E_SHARD ?= 1/1
 
-test-e2e: $(TARGET) $(CP_PROC_TARGET)
+test-e2e: $(TARGET) $(CP_PROC_TARGET) $(CP_STATIC_TARGET)
 	python3 tests/e2e.py $(if $(E2E_JOBS),-j $(E2E_JOBS)) --shard $(E2E_SHARD)
 
 test-shutdown: $(TARGET)
@@ -305,7 +321,7 @@ init:
 	git config core.hooksPath .githooks
 
 clean:
-	rm -f $(TARGET) $(CP_TARGET) $(CP_PROC_TARGET) $(OBJ) $(CP_OBJ) $(DEP) $(YYJSON_OBJ) $(SIPHASH_OBJ) $(TEST_BINS)
+	rm -f $(TARGET) $(CP_TARGET) $(CP_PROC_TARGET) $(CP_STATIC_TARGET) $(OBJ) $(CP_OBJ) $(DEP) $(YYJSON_OBJ) $(SIPHASH_OBJ) $(TEST_BINS)
 
 distclean:
 	rm -rf $(LIB_DIR) build-fast

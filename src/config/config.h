@@ -59,12 +59,20 @@ typedef struct {
   const char *node_bin;
   /** Directory of node data; NULL if unset (process driver, which requires it). */
   const char *node_dir;
+  /**
+   * KV_CP_NODES: "host:port,..." of nodes that already run; node id i is entry i (static driver,
+   * which requires it). NULL if unset.
+   */
+  const char *nodes;
+  /** Entries in nodes, 0 if unset. */
+  int node_count;
 } cp_config;
 
 /**
  * Fill cfg from the environment like config_load. Also fails if REPLICAS > INITIAL_NODES,
- * INITIAL_NODES > MAX_NODES, or READ_QUORUM or WRITE_QUORUM > REPLICAS. Warns on stderr if
- * READ_QUORUM + WRITE_QUORUM <= REPLICAS (reads may miss the last acked write) or 2 *
+ * INITIAL_NODES > MAX_NODES, MAX_NODES > the entries of KV_CP_NODES when set (then INITIAL_NODES
+ * and MAX_NODES default to that count), or READ_QUORUM or WRITE_QUORUM > REPLICAS. Warns on stderr
+ * if READ_QUORUM + WRITE_QUORUM <= REPLICAS (reads may miss the last acked write) or 2 *
  * WRITE_QUORUM <= REPLICAS (a write reads the clocks of W replicas, which may miss it).
  */
 int cp_config_load(cp_config *cfg);

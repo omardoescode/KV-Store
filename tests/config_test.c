@@ -118,17 +118,29 @@ static void test_bad_listen_addr(void) {
 }
 
 static const char *const CP_VARS[] = {
-    "KV_CP_LISTEN_ADDR",      "KV_CP_DB_PATH",
-    "KV_CP_LOG_PATH",         "KV_CP_THREADS",
-    "KV_CP_INITIAL_NODES",    "KV_CP_MAX_NODES",
-    "KV_CP_REPLICAS",         "KV_CP_VNODES",
-    "KV_CP_SCALE_RPS",        "KV_CP_SCALE_WINDOW_S",
-    "KV_CP_SCALE_COOLDOWN_S", "KV_CP_PROBE_INTERVAL_MS",
-    "KV_CP_PROBE_FAILS",      "KV_CP_FORWARD_TIMEOUT_MS",
-    "KV_CP_NODE_IMAGE",       "KV_CP_NODE_BASE_PORT",
-    "KV_CP_DOCKER_SOCK",      "KV_CP_NODE_NETWORK",
-    "KV_CP_NODE_BIN",         "KV_CP_NODE_DIR",
-    "KV_CP_READ_QUORUM",      "KV_CP_WRITE_QUORUM",
+    "KV_CP_LISTEN_ADDR",
+    "KV_CP_DB_PATH",
+    "KV_CP_LOG_PATH",
+    "KV_CP_THREADS",
+    "KV_CP_INITIAL_NODES",
+    "KV_CP_MAX_NODES",
+    "KV_CP_REPLICAS",
+    "KV_CP_VNODES",
+    "KV_CP_SCALE_RPS",
+    "KV_CP_SCALE_WINDOW_S",
+    "KV_CP_SCALE_COOLDOWN_S",
+    "KV_CP_PROBE_INTERVAL_MS",
+    "KV_CP_PROBE_FAILS",
+    "KV_CP_FORWARD_TIMEOUT_MS",
+    "KV_CP_NODE_IMAGE",
+    "KV_CP_NODE_BASE_PORT",
+    "KV_CP_DOCKER_SOCK",
+    "KV_CP_NODE_NETWORK",
+    "KV_CP_NODE_BIN",
+    "KV_CP_NODE_DIR",
+    "KV_CP_READ_QUORUM",
+    "KV_CP_WRITE_QUORUM",
+    "KV_CP_NODES",
 };
 
 static void cp_set_required(void) {
@@ -238,6 +250,42 @@ static void test_cp_bad(void) {
   printf("  test_cp_bad OK\n");
 }
 
+static void test_cp_node_list_sets_node_counts(void) {
+  cp_set_required();
+  setenv("KV_CP_NODES", "a:1,b:2,c:3,d:4", 1);
+  cp_config cfg;
+  assert(cp_config_load(&cfg) == 0);
+  assert(strcmp(cfg.nodes, "a:1,b:2,c:3,d:4") == 0);
+  assert(cfg.node_count == 4);
+  assert(cfg.initial_nodes == 4);
+  assert(cfg.max_nodes == 4);
+  setenv("KV_CP_INITIAL_NODES", "3", 1);
+  assert(cp_config_load(&cfg) == 0);
+  assert(cfg.initial_nodes == 3);
+  assert(cfg.max_nodes == 4);
+  cp_set_required();
+  assert(cp_config_load(&cfg) == 0);
+  assert(cfg.nodes == NULL);
+  assert(cfg.node_count == 0);
+  printf("  test_cp_node_list_sets_node_counts OK\n");
+}
+
+static void test_cp_node_counts_must_fit_the_node_list(void) {
+  cp_set_required();
+  setenv("KV_CP_NODES", "a:1,b:2,c:3", 1);
+  setenv("KV_CP_INITIAL_NODES", "4", 1);
+  setenv("KV_CP_MAX_NODES", "4", 1);
+  cp_config cfg;
+  assert(cp_config_load(&cfg) == -1);
+  unsetenv("KV_CP_INITIAL_NODES");
+  assert(cp_config_load(&cfg) == -1);
+  cp_set_required();
+  setenv("KV_CP_NODES", "a:1,b:2", 1);
+  // REPLICAS defaults to 3, more than the 2 listed nodes.
+  assert(cp_config_load(&cfg) == -1);
+  printf("  test_cp_node_counts_must_fit_the_node_list OK\n");
+}
+
 /** Load the cp config with stderr sent to a file; return what it printed (static buffer). */
 static const char *cp_load_stderr(int *rc) {
   static char out[4096];
@@ -316,6 +364,8 @@ int main(void) {
   test_cp_rejects_quorums_that_may_miss_acknowledged_writes();
   test_cp_warns_when_write_quorums_may_not_overlap();
   test_cp_quorums_default_to_a_majority_of_replicas();
+  test_cp_node_list_sets_node_counts();
+  test_cp_node_counts_must_fit_the_node_list();
   printf("all config tests passed\n");
   return 0;
 }
