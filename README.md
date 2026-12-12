@@ -3,15 +3,23 @@ A unecessarily elaborate KV Store. Might be better than DynamoDB
 
 ## Running the KV benchmark script
 ```
-chmod +x ./HW4_benchmark_exec.sh && ./HW4_benchmark_exec.sh
+bash instructor-provided/kv_bench_setup.sh
+python3 instructor-provided/kv_bench.py
+bash instructor-provided/kv_bench_setup.sh stop
 ```
+The setup script builds and starts the local three-node cluster. The benchmark script only sends
+requests to the running cluster; pass `set` or `get` to run one phase. The setup script's `stop`
+command shuts down the cluster. SQLite data and logs are kept in `cluster-run/` between runs.
+The source archive includes the required third-party source, so no Git or submodule initialization
+is needed. Requirements: Python 3, make, gcc, a C++ compiler, cmake, pkg-config, and OpenSSL,
+zlib, and SQLite 3 development files.
 
 ## Quick start
 
 If you only want to run the server, see [Docker](#docker) instead.
 
 ```sh
-make init                # check tools, fetch submodules, enable git hooks
+make                      # build (third-party sources are included)
 cp .env.example .env     # config; see comments in the file
 make run
 curl -d '{"value":"v"}' 127.0.0.1:7890/k

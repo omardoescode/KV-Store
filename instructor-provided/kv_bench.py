@@ -6,15 +6,15 @@ Usage:
   python kv_bench.py get      # read + verify only, e.g. after restarting the server (durability)
 """
 
+import http.client
+import json
 import queue
 import sys
 import threading
 import time
 
-import requests
-
-BASE_URL = "http://127.0.0.1:7890"
 EXPECTED_NODES = 3
+CP_PORT = 7890
 NUM_THREADS = 3
 OPS_PER_THREAD = 100
 NUM_KEYS = NUM_THREADS * OPS_PER_THREAD  # keys per phase
@@ -24,6 +24,28 @@ MAX_LOGGED_PROBLEMS = 5  # print the first few errors/mismatches, count the rest
 _local = threading.local()
 _log_lock = threading.Lock()
 _logged = 0
+
+
+def http_request(method, path, body=None):
+    """Make a keep-alive request using one connection per benchmark thread."""
+    connection = getattr(_local, "connection", None)
+    if connection is None:
+        connection = http.client.HTTPConnection("127.0.0.1", CP_PORT, timeout=5)
+        _local.connection = connection
+    try:
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read()
+    except Exception:
+        connection.close()
+        _local.connection = None
+        raise
+
+
+def check_status(status, body):
+    if not 200 <= status < 300:
+        raise RuntimeError(f"HTTP {status}: {body.decode('utf-8', errors='replace')}")
 
 
 def log_problem(msg):
@@ -36,27 +58,19 @@ def log_problem(msg):
             print("  (further errors/mismatches suppressed; see counts in the results)")
 
 
-def session():
-    # One pooled connection per thread, so we time the store rather than TCP setup.
-    # requests.Session is not meant to be shared across threads.
-    if not hasattr(_local, "session"):
-        _local.session = requests.Session()
-    return _local.session
-
-
 def kv_store_operation(op_type, key, value):
     """Returns 'ok', 'mismatch', or 'error'. For 'get', value is the expected value."""
     try:
         if op_type == "set":
-            r = session().post(f"{BASE_URL}/{key}", json={"value": value})
-            r.raise_for_status()
+            status, body = http_request(
+                "POST", f"/{key}", json.dumps({"value": value}).encode("utf-8")
+            )
+            check_status(status, body)
             return "ok"
         if op_type == "get":
-            r = session().get(f"{BASE_URL}/{key}")
-            r.raise_for_status()
-            got = r.json().get(
-                "value"
-            )  # adjust if your server returns a different shape
+            status, body = http_request("GET", f"/{key}")
+            check_status(status, body)
+            got = json.loads(body).get("value")
             if got == value:
                 return "ok"
             log_problem(f"Mismatch on get '{key}': expected {value!r}, got {got!r}")
@@ -155,9 +169,9 @@ def report(name, stats, elapsed):
 
 
 def require_three_nodes():
-    response = requests.get(f"{BASE_URL}/_cp/nodes", timeout=5)
-    response.raise_for_status()
-    nodes = response.json().get("nodes", [])
+    status, body = http_request("GET", "/_cp/nodes")
+    check_status(status, body)
+    nodes = json.loads(body).get("nodes", [])
     active = [
         node for node in nodes
         if node.get("state") == "ACTIVE" and node.get("in_ring")
@@ -169,11 +183,7 @@ def require_three_nodes():
         )
 
 
-if __name__ == "__main__":
-    phases = sys.argv[1:] or ["set", "get"]
-    if any(p not in ("set", "get") for p in phases):
-        sys.exit("usage: python kv_bench.py [set] [get]")
-
+def run_benchmark(phases):
     require_three_nodes()
 
     results = {}
@@ -194,11 +204,16 @@ if __name__ == "__main__":
     total_avg_latency = (
         1e3 * total_latency / total_attempted if total_attempted else float("nan")
     )
-    # Each request counts once: no multiplier.
     print(
         f"TOTAL: {total_ok} successful, {total_failed} failed in {total_time:.2f}s "
         f"({total_attempted / total_time:.1f} ops/s, "
         f"avg_latency={total_avg_latency:.2f} ms, error_rate={total_error_rate:.2f}%)"
     )
-    if total_failed:
-        sys.exit(1)
+    return 1 if total_failed else 0
+
+if __name__ == "__main__":
+    phases = sys.argv[1:] or ["set", "get"]
+    if any(p not in ("set", "get") for p in phases):
+        sys.exit("usage: python kv_bench.py [set] [get]")
+
+    sys.exit(run_benchmark(phases))
