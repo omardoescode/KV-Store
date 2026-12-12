@@ -2,10 +2,13 @@
 // 127.0.0.1:(KV_CP_NODE_BASE_PORT + id), with its data in KV_CP_NODE_DIR/node-<id>/.
 // KV_CP_FAULT="<phase>:<victim>" kills a node (victim = id, or "target") or cp ("cp") when the
 // phase starts.
+// FAST build: KV_CP_NODE_UDS=1 puts each node on the Unix socket KV_CP_NODE_DIR/node-<id>/kv.sock
+// instead of TCP, to skip loopback TCP and its netfilter hooks when cp and nodes share a host.
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +23,7 @@ static const char *node_bin;
 static const char *node_dir;
 static int base_port;
 static logger dlog;
+static bool use_uds;
 
 int driver_init(const cp_config *cfg, logger log) {
   dlog = log;
@@ -34,6 +38,10 @@ int driver_init(const cp_config *cfg, logger log) {
     perror(node_dir);
     return -1;
   }
+#ifdef KV_FAST
+  const char *uds = getenv("KV_CP_NODE_UDS");
+  use_uds = uds && strcmp(uds, "1") == 0;
+#endif
   // Children are reaped at once; liveness is checked with kill(pid, 0).
   (void)signal(SIGCHLD, SIG_IGN);
   return 0;
@@ -41,6 +49,13 @@ int driver_init(const cp_config *cfg, logger log) {
 
 static void node_path(char *out, size_t len, int id, const char *file) {
   (void)snprintf(out, len, "%s/node-%d%s%s", node_dir, id, file ? "/" : "", file ? file : "");
+}
+
+/** Write the address of node id to addr. Returns 0, or -1 if it does not fit. */
+static int node_addr(int id, char addr[DRIVER_ADDR_LEN]) {
+  int n = use_uds ? snprintf(addr, DRIVER_ADDR_LEN, "unix:%s/node-%d/kv.sock", node_dir, id)
+                  : snprintf(addr, DRIVER_ADDR_LEN, "127.0.0.1:%d", base_port + id);
+  return n > 0 && n < DRIVER_ADDR_LEN ? 0 : -1;
 }
 
 /** Return the pid of node id if it runs, else 0. */
@@ -59,7 +74,10 @@ static pid_t node_pid(int id) {
 }
 
 int driver_spawn(int id, char addr[DRIVER_ADDR_LEN]) {
-  (void)snprintf(addr, DRIVER_ADDR_LEN, "127.0.0.1:%d", base_port + id);
+  if (node_addr(id, addr) != 0) {
+    dlog.log(dlog.ctx, LOG_ERROR, "driver: node %d: address too long, see KV_CP_NODE_DIR", id);
+    return -1;
+  }
   if (node_pid(id) != 0) {
     return 0;
   }
@@ -137,8 +155,9 @@ int driver_list(driver_node *out, size_t max) {
   for (int id = 1; id <= 1024 && n != max; id++) {
     if (node_pid(id) != 0) {
       out[n].id = id;
-      (void)snprintf(out[n].addr, DRIVER_ADDR_LEN, "127.0.0.1:%d", base_port + id);
-      n++;
+      if (node_addr(id, out[n].addr) == 0) {
+        n++;
+      }
     }
   }
   return (int)n;

@@ -221,6 +221,8 @@ int main(void) {
   http_handle(server, HTTP_DELETE, "/{key}", delete_handler, NULL);
   http_handle(server, HTTP_GET, "/_cp/nodes", nodes_handler, NULL);
   http_on_worker_exit(server, fwd_thread_free);
+  const char *pin = getenv("KV_CP_PIN_CPUS");
+  http_pin_threads(server, (bool)(pin != NULL && strcmp(pin, "1") == 0));
   pthread_t signal_thread;
   if (sem_init(&server_stopping, 0, 0) != 0 ||
       pthread_create(&signal_thread, NULL, wait_for_signal, server) != 0) {
