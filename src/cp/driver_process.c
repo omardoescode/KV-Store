@@ -40,7 +40,7 @@ int driver_init(const cp_config *cfg, logger log) {
   }
 #ifdef KV_FAST
   const char *uds = getenv("KV_CP_NODE_UDS");
-  use_uds = uds && strcmp(uds, "1") == 0;
+  use_uds = (bool)(uds != NULL && strcmp(uds, "1") == 0);
 #endif
   // Children are reaped at once; liveness is checked with kill(pid, 0).
   (void)signal(SIGCHLD, SIG_IGN);

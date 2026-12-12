@@ -82,11 +82,20 @@ def parse_args():
     parser.add_argument("--k6-procs", type=int, default=1,
                         help="parallel k6 processes; rate and VUs are split, the CPUs of --pin-k6 too. "
                              "Merged p50/p95/p99 = max over processes (an upper bound)")
+    parser.add_argument("--limit-node", help="process: ID:QUOTA/PERIOD (us), put node ID in a new cgroup with "
+                        "cpu.max QUOTA PERIOD, e.g. 3:10000/100000 = 0.1 CPU. Needs sudo. A respawned node is "
+                        "not limited")
     parser.add_argument("--fast", action="store_true", help="process: use the make FAST=1 build (build-fast/)")
     parser.add_argument("--pre-vus-div", type=int, default=100,
                         help="open loop: k6 preAllocatedVUs = rate / this")
     parser.add_argument("--max-vus-div", type=int, default=20, help="open loop: k6 maxVUs = rate / this")
     parser.add_argument("--node-cpus", help="dind: CPU limit of each node container, so the stores are the bottleneck")
+    parser.add_argument("--direct", action="store_true",
+                        help="process: k6 sends each key straight to its node (FNV-1a(key) %% node count), "
+                             "no cp hop; cp only starts the nodes")
+    parser.add_argument("--env", action="append", default=[], metavar="KEY=VAL",
+                        help="extra env for cp and nodes (process: nodes inherit cp env; dind: cp container "
+                             "only). Repeatable")
     args = parser.parse_args()
     global CP_BIN, NODE_BIN
     if args.fast:
@@ -114,6 +123,15 @@ def parse_args():
         parser.error("give --step, --rates, --closed, or a mix of them")
     if args.baseline and not args.rates:
         parser.error("--baseline needs --rates")
+    if any("=" not in e or not e.split("=", 1)[0] for e in args.env):
+        parser.error("--env wants KEY=VAL")
+    args.extra_env = dict(e.split("=", 1) for e in args.env)
+    if args.direct and args.driver != "process":
+        parser.error("--direct needs --driver process")
+    if args.direct and args.baseline:
+        parser.error("--direct and --baseline do not mix")
+    if args.direct and args.replicas != ["1"]:
+        parser.error("--direct needs --replicas 1 (k6 sends each key to one node, no replication)")
     if not args.no_pin and args.pin_k6 == PIN_K6_DEFAULT and os.cpu_count() != 12:
         parser.error("default pinning assumes 12 logical CPUs; set --pin-* or use --no-pin")
     return args
@@ -279,7 +297,7 @@ def measure(args, read_pct, rate, summary_path, cluster, url=None, vus=None):
     load = {"MODE": "closed", "VUS": str(vus)} if vus else {
         "MODE": "step", "RATE": str(rate), "PRE_VUS": str(max(50, rate // args.pre_vus_div)),
         "MAX_VUS": str(max(200, rate // args.max_vus_div))}
-    row = run_k6(args, read_pct, {**load, "DURATION": f"{args.duration}s", "PRELOAD": "0",
+    row = run_k6(args, read_pct, {**load, **({} if url else cluster.k6_env), "DURATION": f"{args.duration}s", "PRELOAD": "0",
                                   "SUMMARY_PATH": summary_path}, cluster.cpu, url)
     nodes1 = cluster.nodes()
     events = [f"node {k}: {nodes0.get(k)} -> {nodes1.get(k)}"
@@ -342,10 +360,12 @@ def process_cluster(args, node_count, replicas):
         "KV_CP_PROBE_INTERVAL_MS": "100",
         "KV_CP_PROBE_FAILS": "3",
     })
+    env.update(args.extra_env)
     cmd = [CP_BIN] if args.no_pin else ["taskset", "-c", PIN_CP, CP_BIN]
     cp = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL)
     relay = None
+    weak_cg = None
     try:
         wait_active(args.cp_port, node_count)
         pids = node_pids(node_dir)
@@ -354,6 +374,14 @@ def process_cluster(args, node_count, replicas):
             for pid, cpus in zip(pids, PIN_NODES):
                 subprocess.run(["taskset", "-a", "-pc", cpus, str(pid)], check=True,
                                stdout=subprocess.DEVNULL)
+        if args.limit_node:
+            node_id, cpu_max = args.limit_node.split(":")
+            weak_cg = f"/sys/fs/cgroup/kv-bench-weak-{os.getpid()}"
+            subprocess.run(["sudo", "mkdir", "-p", weak_cg], check=True)
+            subprocess.run(["sudo", "tee", f"{weak_cg}/cpu.max"], input=cpu_max.replace("/", " ") + "\n",
+                           text=True, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["sudo", "tee", f"{weak_cg}/cgroup.procs"], input=f"{pids[int(node_id) - 1]}\n",
+                           text=True, check=True, stdout=subprocess.DEVNULL)
 
         def nodes():
             try:
@@ -375,7 +403,13 @@ def process_cluster(args, node_count, replicas):
         cluster = SimpleNamespace(
             cpu=lambda: {"cp_cpu": cpu_seconds(cp.pid),
                          "nodes_cpu": sum(cpu_seconds(p) for p in pids)},
-            nodes=nodes, log_mark=lambda: os.path.getsize(log_path), log_since=log_since)
+            nodes=nodes, log_mark=lambda: os.path.getsize(log_path), log_since=log_since, k6_env={})
+        if args.direct:
+            # Sorted by id so the order (and so the key to node map) is stable.
+            addrs = [n["addr"] for n in sorted(cp_nodes(args.cp_port), key=lambda n: str(n["id"]))]
+            cluster.k6_env = {"NODE_URLS": ",".join(f"http://{a}" for a in addrs)}
+            for a in addrs:
+                wait_port(int(a.rsplit(":", 1)[1]))
         if args.baseline and node_count == 1:
             addr = cp_nodes(args.cp_port)[0]["addr"]
             relay_port = args.cp_port + 1
@@ -398,6 +432,10 @@ def process_cluster(args, node_count, replicas):
                 cp.kill()
                 cp.wait()
         kill_nodes(node_dir)
+        if weak_cg:
+            # A node still in the cgroup (it should be dead by now) goes back to the root first.
+            subprocess.run(["sudo", "sh", "-c", f"for p in $(cat {weak_cg}/cgroup.procs); do "
+                            f"echo $p > /sys/fs/cgroup/cgroup.procs; done; rmdir {weak_cg}"], check=False)
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
@@ -433,6 +471,7 @@ def dind_cluster(args, node_count, replicas):
                       "-e", "KV_CP_SCALE_RPS=0",
                       "-e", "KV_CP_PROBE_INTERVAL_MS=100",
                       "-e", "KV_CP_PROBE_FAILS=3",
+                      *[x for k, v in args.extra_env.items() for x in ("-e", f"{k}={v}")],
                       "kv-control"],
             check=True, capture_output=True, text=True).stdout.strip()
         wait_active(args.cp_port, node_count)
@@ -464,7 +503,7 @@ def dind_cluster(args, node_count, replicas):
                 "nodes_cpu": sum(cgroup_cpu_seconds(os.path.join(nested, i)) for i in node_ids),
                 "dind_cpu": cgroup_cpu_seconds(args.dind_cgroup),
             },
-            nodes=nodes, log_mark=time.time,
+            nodes=nodes, log_mark=time.time, k6_env={},
             log_since=lambda mark: subprocess.run(
                 docker + ["logs", "--since", f"{mark:.6f}", "kv-cp"],
                 capture_output=True, text=True, errors="replace").stdout)
@@ -504,7 +543,8 @@ def dind_cluster(args, node_count, replicas):
 def run_setup(args, node_count, replicas, repeat, out, rows):
     make_cluster = process_cluster if args.driver == "process" else dind_cluster
     with make_cluster(args, node_count, replicas) as cluster:
-        run_k6(args, 100, {"MODE": "step", "RATE": "1", "DURATION": "1s", "PRELOAD": "1"}, cluster.cpu, procs_n=1)
+        run_k6(args, 100, {"MODE": "step", "RATE": "1", "DURATION": "1s", "PRELOAD": "1", **cluster.k6_env},
+               cluster.cpu, procs_n=1)
         quorum = int(replicas) // 2 + 1
         base = {"repeat": repeat, "nodes": node_count, "replicas": replicas,
                 "write_quorum": quorum, "read_quorum": quorum}
@@ -536,6 +576,25 @@ def run_setup(args, node_count, replicas, repeat, out, rows):
                 print(f"{name}: {'ok' if row['ok'] else 'FAIL ' + row['reason']}", flush=True)
 
 
+def knobs(args):
+    """The settings of a run, for the CSV and summary.md, so a sweep can be read back."""
+    dind = args.driver == "dind"
+    pinned = not args.no_pin
+    return {
+        "path": "direct" if args.direct else "cp",
+        "build": "fast" if args.fast and not dind else "normal",
+        "cp_threads": 2 if dind else args.cp_threads,
+        "node_threads": "" if dind else args.node_threads,
+        "k6_procs": args.k6_procs,
+        "pin_k6": PIN_K6 if pinned else "off",
+        "pin_cp": PIN_CP if pinned else "off",
+        "pin_nodes": "/".join(PIN_NODES) if pinned else "off",
+        "pre_vus_div": args.pre_vus_div,
+        "max_vus_div": args.max_vus_div,
+        "env": " ".join(f"{k}={v}" for k, v in args.extra_env.items()),
+    }
+
+
 def fmt(value, spec=".2f"):
     return "" if value is None else format(value, spec)
 
@@ -551,7 +610,12 @@ def write_summary(args, out, rows):
     else:
         setup = f"Driver: process. Pinning: {'off' if args.no_pin else 'k6 ' + PIN_K6 + ', cp ' + PIN_CP + ', nodes ' + ' / '.join(PIN_NODES)}"
     dind_head, dind_sep = (" DinD CPU |", "---:|") if dind else ("", "")
+    path = ("direct: k6 -> node, node = FNV-1a(key) % node count; cp only starts the nodes, gets no requests"
+            if args.direct else "cp: k6 -> cp -> node(s)")
     lines = ["# KV cluster benchmark", "",
+             f"Path: {path}.", "",
+             "Knobs: " + ", ".join(f"{name} {value if value != '' else '-'}"
+                                   for name, value in knobs(args).items()) + ".", "",
              f"Host CPUs: {os.cpu_count()}. {setup}. "
              f"{args.repeats} repeat(s); each cell is the median over repeats. {args.duration:g} s per run, "
              f"{args.keys} keys (Zipf s=0.99), {args.value_size}-byte values. "
@@ -623,7 +687,7 @@ def write_summary(args, out, rows):
                   f"- Keys: {args.keys}, all written before the test. Key choice: Zipf, s = 0.99 (a few hot keys).",
                   f"- Value size: {args.value_size} bytes.",
                   f"- Load: closed loop. Each k6 VU sends its next request when the last one returns. "
-                  f"k6 -> cp -> node(s), HTTP/1.1 keep-alive.",
+                  f"{'k6 -> node (direct, no cp)' if args.direct else 'k6 -> cp -> node(s)'}, HTTP/1.1 keep-alive.",
                   f"- Run: {args.duration:g} s per run, {args.repeats} repeat(s), median shown.", "",
                   "Settings:", "",
                   "- KV stores: storage nodes in the cluster.",
@@ -717,11 +781,11 @@ def run(args):
                   "vus", "achieved_rps", "avg_ms", "p50_ms", "p95_ms", "p99_ms", "read_p50_ms", "read_p95_ms", "read_p99_ms",
                   "write_p50_ms", "write_p95_ms", "write_p99_ms", "error_pct", "dropped_pct", "cp_cpu",
                   "nodes_cpu", "dind_cpu", "k6_cpu", "load1", "k6_exit", "node_events", "node_event_detail",
-                  "ok", "reason", "summary_file"]
+                  "ok", "reason", "summary_file", *knobs(args)]
         with open(os.path.join(out, "summary.csv"), "w", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
-            writer.writerows({**r, "commit": commit, "driver": args.driver} for r in rows)
+            writer.writerows({**r, "commit": commit, "driver": args.driver, **knobs(args)} for r in rows)
         if rows:
             write_summary(args, out, rows)
     print(out)

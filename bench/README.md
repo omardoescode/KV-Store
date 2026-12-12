@@ -19,6 +19,23 @@ slow host drift spreads over all setups. By default k6, cp and each node are pin
 physical cores with `taskset` (12 logical CPUs; `--no-pin` turns it off), and each run records cp,
 node and k6 CPU use.
 
+`--direct` (process driver, `--replicas 1` only, not with `--baseline`) takes cp out of the request
+path: cp still starts the nodes, but k6 sends each key straight to a node. k6 gets the node addresses
+from `/_cp/nodes` (sorted by id) and picks node = FNV-1a(key) % node count, so a key always hits the
+same node, preload included. This hash is not cp's SipHash, so keys spread over nodes differently
+(Zipf 10k keys, 3 nodes: request shares about 37/33/29%). cp CPU stays in the tables (about 0).
+
+`--env KEY=VAL` (repeatable) adds env to cp. In process mode nodes inherit cp's env, so it reaches
+them too; in dind mode it goes to the cp container only (cp passes a fixed list of node settings on).
+
+`summary.csv` records the knobs of each run (`path` cp/direct, `build` fast/normal, `cp_threads`,
+`node_threads`, `k6_procs`, `pin_k6`, `pin_cp`, `pin_nodes`, `pre_vus_div`, `max_vus_div`, `env`);
+`summary.md` shows them on its `Path:` and `Knobs:` lines.
+
+```sh
+python3 bench/cluster_profile.py --fast --direct --nodes 3 --replicas 1 --closed 64 --env KV_SOME_KNOB=1
+```
+
 Output is written to `cluster-results/<timestamp>/` (gitignored): `summary.csv` has one row per k6
 run (setup, rate, latency per operation, errors, dropped iterations, CPU, host load, commit),
 `summary.md` has median tables, and each run keeps its k6 JSON summary.
