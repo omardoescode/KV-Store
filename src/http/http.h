@@ -1,6 +1,7 @@
 #ifndef HTTP_HTTP_H
 #define HTTP_HTTP_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 typedef struct http_server http_server;
@@ -81,7 +82,8 @@ void http_use(http_server *s, http_middleware mw, void *ctx);
 int http_default_threads(void);
 
 /**
- * Serve addr ("host:port") with threads event loops, one on the calling thread.
+ * Serve addr ("host:port", or "unix:/path" for a Unix socket) with threads event loops, one on
+ * the calling thread.
  * Requires threads >= 1. Returns 0 after http_server_stop, when every loop has stopped;
  * returns -1 on setup failure or if an event loop fails. Joins all its threads before it returns.
  */
@@ -95,6 +97,12 @@ size_t http_percent_encode(char *out, const char *s, size_t len);
 
 /** Run fn on each worker thread when its loop stops, while the loop still exists. */
 void http_on_worker_exit(http_server *s, void (*fn)(void));
+
+/**
+ * If on, pin event loop i to the (i mod n)-th of the n CPUs the process may run on (Linux).
+ * Call before http_listen_and_serve.
+ */
+void http_pin_threads(http_server *s, bool on);
 
 /**
  * Make http_listen_and_serve stop accepting connections, wait up to 5 s for open requests to

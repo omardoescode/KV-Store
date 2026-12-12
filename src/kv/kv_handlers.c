@@ -86,6 +86,13 @@ static int header_uint(const http_request *request, http_str name, uint64_t max,
  * gives the empty clock or 0. On a malformed one, respond 400 and return -1.
  */
 static int stamp_of(http_response *response, const http_request *request, vstamp *stamp) {
+#ifdef KV_FAST
+  // The FAST build ignores stamps (kv_store.c), and its cp sends none.
+  (void)response;
+  (void)request;
+  *stamp = (vstamp){0};
+  return 0;
+#endif
   http_str clock = http_req_header(request, HTTP_STR("x-kv-clock"));
   uint64_t coord = 0;
   if (vclock_decode(clock.ptr, clock.len, &stamp->clock) != 0 ||
@@ -99,6 +106,40 @@ static int stamp_of(http_response *response, const http_request *request, vstamp
   stamp->coord = (int)coord;
   return 0;
 }
+
+#ifdef KV_FAST
+/**
+ * Respond 200 {"value":"<value>"} if value holds only printable ASCII other than '"' and '\\',
+ * which the JSON writer would copy as they are. Returns false, having written nothing, otherwise.
+ */
+static bool write_plain_value(http_response *response, const char *value, size_t value_len) {
+  for (size_t i = 0; i != value_len; i++) {
+    unsigned char c = (unsigned char)value[i];
+    if (c < 0x20 || c >= 0x7f || c == '"' || c == '\\') {
+      return false;
+    }
+  }
+  static const char open[] = "{\"value\":\"";
+  static const char close[] = "\"}";
+  char stack[512];
+  size_t len = sizeof(open) - 1 + value_len + sizeof(close) - 1;
+  char *out = len <= sizeof(stack) ? stack : malloc(len);
+  if (!out) {
+    return false;
+  }
+  memcpy(out, open, sizeof(open) - 1);
+  if (value_len) {
+    memcpy(out + sizeof(open) - 1, value, value_len);
+  }
+  memcpy(out + sizeof(open) - 1 + value_len, close, sizeof(close) - 1);
+  http_set_header(response, HTTP_STR("content-type"), HTTP_STR("application/json"));
+  http_write(response, 200, out, len);
+  if (out != stack) {
+    free(out);
+  }
+  return true;
+}
+#endif
 
 /**
  * Route the HTTP GET request to kv_store to then access the hashmap.
@@ -128,6 +169,13 @@ static void kv_get_handler(http_response *response, const http_request *request,
     return;
   }
 
+#ifdef KV_FAST
+  if (write_plain_value(response, value, value_len)) {
+    free(value);
+    free(key);
+    return;
+  }
+#endif
   json_builder *b = json_builder_new();
   json_node *r = json_new_obj(b);
   // An empty value comes back as NULL, and json_new_str(b, NULL, 0) fails.

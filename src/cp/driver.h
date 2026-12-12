@@ -8,11 +8,17 @@
 
 /**
  * Starts and stops storage nodes. One implementation is linked into cp: driver_docker.c
- * (containers through the Docker API) or driver_process.c (local processes, for tests).
+ * (containers through the Docker API), driver_process.c (local processes, for tests) or
+ * driver_static.c (nodes that already run, listed in KV_CP_NODES; it starts and stops none).
  * Called from the controller thread only.
  */
 
+#ifdef KV_FAST
+// Room for "unix:" and a socket path (sun_path: 108 bytes), see KV_CP_NODE_UDS.
+enum { DRIVER_ADDR_LEN = 128 };
+#else
 enum { DRIVER_ADDR_LEN = 64 };
+#endif
 
 typedef struct {
   int id;

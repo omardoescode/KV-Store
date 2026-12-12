@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "h2o.h"
@@ -49,6 +50,8 @@ struct http_server {
   // which stays readable once written, so a stop before the loops start is not lost.
   int stop_pipe[2];
   void (*worker_exit)(void);
+  // http_pin_threads: pin loop i to the i-th CPU of the affinity of the process.
+  bool pin_cpus;
 };
 
 // The rest of the middleware chain of one request: server middleware, then group middleware.
@@ -91,6 +94,8 @@ typedef struct {
 typedef struct {
   http_server *server;
   int fd;
+  // The CPU to pin the loop thread to, or -1.
+  int cpu;
   resume_queue *resumes;
   pthread_t tid;
   start_gate *gate;
@@ -227,6 +232,7 @@ http_server *http_server_new(void) {
   s->groups = NULL;
   s->bindings = NULL;
   s->worker_exit = NULL;
+  s->pin_cpus = false;
   if (pipe2(s->stop_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
     h2o_fatal("pipe2: %s", strerror(errno));
   }
@@ -285,6 +291,8 @@ size_t http_percent_encode(char *out, const char *s, size_t len) {
 }
 
 void http_on_worker_exit(http_server *s, void (*fn)(void)) { s->worker_exit = fn; }
+
+void http_pin_threads(http_server *s, bool on) { s->pin_cpus = on; }
 
 void http_server_stop(http_server *s) {
   int saved = errno;
@@ -380,6 +388,44 @@ static int listen_on(const struct addrinfo *ai) {
   return fd;
 }
 
+/**
+ * Open a listener on the Unix socket path; return its descriptor or -1. A socket file that no
+ * process accepts on (left by a dead server) is replaced.
+ */
+static int listen_unix(const char *path) {
+  struct sockaddr_un sun = {.sun_family = AF_UNIX};
+  size_t len = strlen(path);
+  if (len == 0 || len >= sizeof(sun.sun_path)) {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  memcpy(sun.sun_path, path, len + 1);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd == -1) {
+    return -1;
+  }
+  if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
+    close(fd);
+    errno = EADDRINUSE;
+    return -1;
+  }
+  if (errno == ECONNREFUSED) {
+    (void)unlink(path);
+  }
+  close(fd);
+  fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd == -1) {
+    return -1;
+  }
+  if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0 || listen(fd, SOMAXCONN) != 0) {
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+  }
+  return fd;
+}
+
 /** Stop accepting and ask open connections to close once their requests finish. */
 static void on_stop(h2o_socket_t *stop, const char *err) {
   (void)err;
@@ -404,6 +450,14 @@ static size_t open_conns(const h2o_context_t *ctx) {
 static void *run_worker(void *arg) {
   worker *w = arg;
   pthread_setname_np(pthread_self(), "kv-loop");
+#ifdef __linux__
+  if (w->cpu >= 0) {
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET((size_t)w->cpu, &one);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+  }
+#endif
   int stop_fd = fcntl(w->server->stop_pipe[0], F_DUPFD_CLOEXEC, 0);
   if (stop_fd == -1) {
     close(w->fd);
@@ -579,42 +633,62 @@ static struct addrinfo *resolve(const char *addr) {
   return ai;
 }
 
-/**
- * Bind host:port and serve with threads event loops, including the calling thread.
- * Requires threads >= 1. Returns 0 after http_server_stop once every loop has stopped, or -1
- * on setup failure or if an event loop fails. All threads and listeners of this call are
- * stopped and closed before it returns.
- */
-int http_listen_and_serve(http_server *s, const char *addr, int threads) {
-  if (threads < 1) {
-    errno = EINVAL;
-    return -1;
+/** Write the CPUs this process may run on to cpus; return their count, or 0 if pinning is off. */
+static int pin_cpu_list(const http_server *s, int cpus[CPU_SETSIZE]) {
+  int count = 0;
+#ifdef __linux__
+  cpu_set_t allowed;
+  if (s->pin_cpus && sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+    for (int c = 0; c != CPU_SETSIZE; c++) {
+      if (CPU_ISSET((size_t)c, &allowed)) {
+        cpus[count++] = c;
+      }
+    }
   }
-  struct addrinfo *ai = resolve(addr);
-  if (ai == NULL) {
-    return -1;
-  }
+#else
+  (void)s;
+  (void)cpus;
+#endif
+  return count;
+}
 
-  worker *workers = calloc((size_t)threads, sizeof(*workers));
-  if (workers == NULL) {
-    freeaddrinfo(ai);
+/**
+ * Open one listener per worker on addr: "host:port" (one SO_REUSEPORT socket each) or
+ * "unix:/path" (one socket, which every loop polls through its own descriptor). Returns 0, or -1
+ * with every descriptor it opened closed.
+ */
+static int open_listeners(const char *addr, worker *workers, int threads) {
+  bool is_unix = strncmp(addr, "unix:", 5) == 0;
+  struct addrinfo *ai = is_unix ? NULL : resolve(addr);
+  if (!is_unix && ai == NULL) {
     return -1;
   }
+  int rc = 0;
   for (int i = 0; i != threads; i++) {
-    workers[i].server = s;
-    workers[i].fd = listen_on(ai);
+    if (is_unix) {
+      workers[i].fd = i == 0 ? listen_unix(addr + 5) : fcntl(workers[0].fd, F_DUPFD_CLOEXEC, 0);
+    } else {
+      workers[i].fd = listen_on(ai);
+    }
     if (workers[i].fd == -1) {
       while (i-- != 0) {
         close(workers[i].fd);
       }
-      freeaddrinfo(ai);
-      free(workers);
-      return -1;
+      rc = -1;
+      break;
     }
   }
-  freeaddrinfo(ai);
+  if (ai != NULL) {
+    freeaddrinfo(ai);
+  }
+  return rc;
+}
 
-  // workers[0] runs on this thread.
+/**
+ * Run workers[0] on this thread and the others on new threads. Returns 0 once every loop has
+ * stopped, or -1 if a thread could not start or a loop failed.
+ */
+static int run_workers(worker *workers, int threads) {
   start_gate gate = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, GATE_WAIT};
   int started = 1;
   int err = 0;
@@ -633,7 +707,6 @@ int http_listen_and_serve(http_server *s, const char *addr, int threads) {
     for (int i = 0; i != threads; i++) {
       close(workers[i].fd);
     }
-    free(workers);
     errno = err;
     return -1;
   }
@@ -648,6 +721,31 @@ int http_listen_and_serve(http_server *s, const char *addr, int threads) {
       status = -1;
     }
   }
+  return status;
+}
+
+/**
+ * Bind addr ("host:port" or "unix:/path") and serve with threads event loops, including the calling
+ * thread. Requires threads >= 1. Returns 0 after http_server_stop once every loop has stopped, or
+ * -1 on setup failure or if an event loop fails. All threads and listeners of this call are stopped
+ * and closed before it returns.
+ */
+int http_listen_and_serve(http_server *s, const char *addr, int threads) {
+  if (threads < 1) {
+    errno = EINVAL;
+    return -1;
+  }
+  worker *workers = calloc((size_t)threads, sizeof(*workers));
+  if (workers == NULL) {
+    return -1;
+  }
+  int cpus[CPU_SETSIZE];
+  int cpu_count = pin_cpu_list(s, cpus);
+  for (int i = 0; i != threads; i++) {
+    workers[i].server = s;
+    workers[i].cpu = cpu_count ? cpus[i % cpu_count] : -1;
+  }
+  int status = open_listeners(addr, workers, threads) == 0 ? run_workers(workers, threads) : -1;
   free(workers);
   return status;
 }

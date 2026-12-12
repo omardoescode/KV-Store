@@ -29,9 +29,9 @@ typedef struct {
 typedef void (*fwd_cb)(void *ctx, const fwd_result *res);
 
 /**
- * Send req to addr ("ip:port", numeric) and call cb once on this loop thread, never before
- * fwd_send returns. A request on a reused connection that fails before any response byte is sent
- * once more on a new connection.
+ * Send req to addr ("ip:port", numeric, or "unix:/path") and call cb once on this loop thread,
+ * never before fwd_send returns. A request on a reused connection that fails before any response
+ * byte is sent once more on a new connection.
  */
 void fwd_send(const char *addr, const fwd_req *req, fwd_cb cb, void *ctx);
 

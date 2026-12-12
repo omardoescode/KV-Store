@@ -47,16 +47,45 @@ Pre-commit hook and CI run format check, clang-tidy and `make memcheck`.
 
 ## FAST build
 
-`make FAST=1` builds `build-fast/app`, `build-fast/kv-cp` and `build-fast/kv-cp-proc` with `-DKV_FAST`, for
+`make FAST=1` builds `build-fast/app`, `build-fast/kv-cp`, `build-fast/kv-cp-proc` and `build-fast/kv-cp-static`
+with `-DKV_FAST`, for
 benchmarks. The default build does not change. Same HTTP API and env vars.
 
-- cp (`src/cp/fast_main.c`): starts `KV_CP_INITIAL_NODES` nodes once, then sends each `/<key>` to node
+- cp (`src/cp/fast_main.c`): starts `KV_CP_INITIAL_NODES` nodes once (`kv-cp-static`: takes the first
+  `KV_CP_INITIAL_NODES` entries of `KV_CP_NODES`), then sends each `/<key>` to node
   `key_position(key) % count` over keep-alive connections and relays the answer. `GET /_cp/nodes` lists them,
   all `ACTIVE`; no other `/_cp/` routes.
 - No replication (N = 1, `KV_CP_REPLICAS` ignored), quorum, clocks, per-key order, probes, respawn, migration,
   autoscale or cp database. A dead node stays dead; its keys answer 503.
 - Node: no request log; last write wins; DELETE removes the key (no tombstone).
 - Logs: `src/log/sync_log.c` replaces the log thread; only rare lines (start-up, errors) remain.
+- cp keeps each pooled node connection read-armed (no `epoll_ctl` per forward).
+- Opt-in env for `kv-cp-proc` (off by default; the operator sets it, cp does not detect the deployment):
+  - `KV_CP_NODE_UDS=1`: each node listens on the Unix socket `KV_CP_NODE_DIR/node-<id>/kv.sock` instead of
+    TCP; cp forwards over it. Skips loopback TCP and its netfilter hooks. Use it only when cp and all nodes
+    run on the same host. Benchmark numbers are reported over TCP unless they say otherwise.
+  - `KV_CP_PIN_CPUS=1`: pin cp event loop i to the i-th CPU the process may run on (e.g. under `taskset`).
+- Any build: `KV_LISTEN_ADDR=unix:/path` makes a node listen on a Unix socket (all loops share one listener).
+
+## Nodes on other hosts (`kv-cp-static`)
+
+`make` also builds `build/kv-cp-static`: cp with the static driver (`src/cp/driver_static.c`). The storage
+nodes already run (any host); cp starts and stops none of them.
+
+- `KV_CP_NODES=host:port,host:port,...` (required): node id i = entry i. cp resolves host names to IPv4 at
+  start. It refuses empty entries, a bad `host:port` (port 1-65535), a name that does not resolve, two entries
+  with the same address, and more than 1024 entries.
+- `KV_CP_INITIAL_NODES` and `KV_CP_MAX_NODES` default to the entry count and must be <= it.
+  `KV_CP_REPLICAS` still defaults to 3, so a list of 1 or 2 nodes needs a lower `KV_CP_REPLICAS`.
+- A cp without state (no `cp.db` rows) adopts every listed node as `ACTIVE`.
+- A dead node is not started again: respawn can only retry its address until the node answers again.
+  Removal of a node (abort of a join) does not stop it.
+- `KV_CP_NODE_*`, `KV_CP_DOCKER_SOCK` and `KV_CP_FAULT` have no effect.
+
+```sh
+KV_CP_NODES=10.0.0.11:7890,10.0.0.12:7890,10.0.0.13:7890 KV_CP_LISTEN_ADDR=0.0.0.0:7890 \
+  KV_CP_DB_PATH=./in/cp.db KV_CP_LOG_PATH=- ./build/kv-cp-static
+```
 
 ## Docker
 
