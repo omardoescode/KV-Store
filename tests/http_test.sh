@@ -62,6 +62,17 @@ for _ in 1 2 3; do
   expect 404 "$url/test"
   expect 404 -X DELETE "$url/test"
 
+  # Bodies off the plain fast path go through the JSON parser and give the same results
+  expect 200 -X POST -d ' { "value" : "sp" } ' "$url/test"
+  expect_body '{"value":"sp"}' "$url/test"
+  expect 200 -X POST -d '{"value":"a\"b"}' "$url/test"
+  expect_body '{"value":"a\"b"}' "$url/test"
+  expect 200 -X POST -d '{"other":1,"value":"order"}' "$url/test"
+  expect_body '{"value":"order"}' "$url/test"
+  expect 400 -X POST -d '{"value":"x"} trailing' "$url/test"
+  expect 400 -X POST -d '{"value":"x"' "$url/test"
+  expect 200 -X DELETE "$url/test"
+
   # Bad input to POST
   expect 400 -X POST -d '{"value":5}' "$url/test"
   expect 400 -X POST -d 'not json' "$url/test"

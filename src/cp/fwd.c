@@ -313,13 +313,40 @@ static void start(op *o) {
   o->conn = c;
 }
 
+/** Append n bytes of s at *dst and move *dst past them. */
+static void put_bytes(char **dst, const char *s, size_t n) {
+  memcpy(*dst, s, n);
+  *dst += n;
+}
+
+/** Write v in decimal to out (at least 20 bytes); return the digit count. */
+static size_t format_size(size_t v, char *out) {
+  char tmp[20];
+  size_t n = 0;
+  do {
+    tmp[n++] = (char)('0' + (v % 10));
+    v /= 10;
+  } while (v != 0);
+  for (size_t i = 0; i != n; i++) {
+    out[i] = tmp[n - 1 - i];
+  }
+  return n;
+}
+
 void fwd_send(const char *addr, const fwd_req *req, fwd_cb cb, void *ctx) {
-  char head[512];
-  int head_len =
-      snprintf(head, sizeof(head), "%s %s HTTP/1.1\r\nhost: kv\r\ncontent-length: %zu\r\n%s\r\n",
-               req->method, req->path, req->body_len, req->headers ? req->headers : "");
-  size_t len = head_len > 0 ? (size_t)head_len + req->body_len : 0;
-  op *o = len && (size_t)head_len < sizeof(head) ? malloc(sizeof(*o) + len) : NULL;
+  // "<method> <path> HTTP/1.1\r\nhost: kv\r\ncontent-length: <n>\r\n<headers>\r\n<body>", built
+  // without printf: this runs once per forwarded request.
+  static const char version[] = " HTTP/1.1\r\nhost: kv\r\ncontent-length: ";
+  const char *headers = req->headers ? req->headers : "";
+  size_t method_len = strlen(req->method);
+  size_t path_len = strlen(req->path);
+  size_t headers_len = strlen(headers);
+  char digits[20];
+  size_t digits_len = format_size(req->body_len, digits);
+  size_t head_len =
+      method_len + 1 + path_len + (sizeof(version) - 1) + digits_len + 2 + headers_len + 2;
+  size_t len = head_len + req->body_len;
+  op *o = malloc(sizeof(*o) + len);
   pool *p = pool_for(addr);
   if (!o || !p || !p->resolved) {
     free(o);
@@ -335,9 +362,17 @@ void fwd_send(const char *addr, const fwd_req *req, fwd_cb cb, void *ctx) {
     h2o_timer_link(http_current_loop(), 0, &o->later);
     return;
   }
-  memcpy(o->data, head, (size_t)head_len);
+  char *dst = o->data;
+  put_bytes(&dst, req->method, method_len);
+  put_bytes(&dst, " ", 1);
+  put_bytes(&dst, req->path, path_len);
+  put_bytes(&dst, version, sizeof(version) - 1);
+  put_bytes(&dst, digits, digits_len);
+  put_bytes(&dst, "\r\n", 2);
+  put_bytes(&dst, headers, headers_len);
+  put_bytes(&dst, "\r\n", 2);
   if (req->body_len) {
-    memcpy(o->data + head_len, req->body, req->body_len);
+    memcpy(dst, req->body, req->body_len);
   }
   o->len = len;
   o->pool = p;

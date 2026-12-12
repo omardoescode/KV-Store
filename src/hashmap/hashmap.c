@@ -15,10 +15,11 @@
 typedef struct hm_entry {
   struct hm_entry *next;
   uint64_t hash;
-  char *key;
   void *val;
   size_t key_len;
   size_t val_len;
+  /** The key, NUL-terminated, in the same allocation as the entry: one malloc per new key. */
+  char key[];
 } hm_entry;
 
 struct hashmap {
@@ -107,7 +108,6 @@ void hashmap_free(hashmap *m) {
     hm_entry *e = m->buckets[i];
     while (e) {
       hm_entry *next = e->next;
-      free(e->key);
       free(e->val);
       free(e);
       e = next;
@@ -135,17 +135,13 @@ int hashmap_put(hashmap *m, const char *key, const void *val, size_t val_len) {
     }
     memcpy(new_val, val, val_len);
   }
-  char *key_copy = malloc(key_len + 1);
-  hm_entry *e = malloc(sizeof(*e));
-  if (!key_copy || !e) {
-    free(key_copy);
-    free(e);
+  hm_entry *e = malloc(sizeof(*e) + key_len + 1);
+  if (!e) {
     free(new_val);
     return -1;
   }
-  memcpy(key_copy, key, key_len + 1);
+  memcpy(e->key, key, key_len + 1);
   e->hash = h;
-  e->key = key_copy;
   e->key_len = key_len;
   e->val = new_val;
   e->val_len = val_len;
@@ -171,7 +167,6 @@ int hashmap_put(hashmap *m, const char *key, const void *val, size_t val_len) {
 
   if (existing) {
     free(old_val);
-    free(key_copy);
     free(e);
   }
   return 0;
@@ -228,7 +223,6 @@ int hashmap_del(hashmap *m, const char *key) {
       *slot = e->next;
       m->count--;
       pthread_rwlock_unlock(&m->lock);
-      free(e->key);
       free(e->val);
       free(e);
       return 1;

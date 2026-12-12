@@ -42,7 +42,17 @@ static void log_requests(http_response *response, const http_request *request, h
  * Return a NUL-terminated copy of the "{key}" path parameter and set *len to its length.
  * On error, respond 400 (key holds a NUL byte or is not UTF-8) or 500 and return NULL.
  */
-static char *key_copy(http_response *response, const http_request *request, size_t *len) {
+enum { KEY_STACK = 256 };
+
+/** Free a key from key_copy unless it is the caller's stack buffer. */
+static void key_free(char *key, const char *stack) {
+  if (key != stack) {
+    free(key);
+  }
+}
+
+static char *key_copy(http_response *response, const http_request *request, size_t *len,
+                      char stack[KEY_STACK]) {
   http_str key = http_req_param(request, HTTP_STR("key"));
   // kv_store takes C strings, so "a%00b" would silently become key "a".
   if (memchr(key.ptr, '\0', key.len) != NULL) {
@@ -56,7 +66,8 @@ static char *key_copy(http_response *response, const http_request *request, size
     http_write(response, 400, message, sizeof(message) - 1);
     return NULL;
   }
-  char *buf = malloc(key.len + 1);
+  // Most keys fit on the stack: no malloc on the hot path.
+  char *buf = key.len < KEY_STACK ? stack : malloc(key.len + 1);
   if (!buf) {
     http_write(response, 500, NULL, 0);
     return NULL;
@@ -142,7 +153,8 @@ static bool write_plain_value(http_response *response, const char *value, size_t
 static void kv_get_handler(http_response *response, const http_request *request, void *arg) {
   kv_store *store = arg;
   size_t key_len;
-  char *key = key_copy(response, request, &key_len);
+  char key_buf[KEY_STACK];
+  char *key = key_copy(response, request, &key_len, key_buf);
   if (!key) {
     return;
   }
@@ -153,13 +165,13 @@ static void kv_get_handler(http_response *response, const http_request *request,
   int get_value = kv_store_get(store, key, &value, &value_len);
 
   if (get_value == 0) { // key not found
-    free(key);
+    key_free(key, key_buf);
     static const char message[] = "Key not found.\n";
     http_write(response, 404, message, sizeof(message) - 1);
     return;
   }
   if (get_value < 0) { // internal error
-    free(key);
+    key_free(key, key_buf);
     http_write(response, 500, NULL, 0);
     return;
   }
@@ -167,7 +179,7 @@ static void kv_get_handler(http_response *response, const http_request *request,
   // Without consistency GET is the hot path: skip the JSON writer for plain values.
   if (!KV_CONSISTENCY && write_plain_value(response, value, value_len)) {
     free(value);
-    free(key);
+    key_free(key, key_buf);
     return;
   }
   json_builder *b = json_builder_new();
@@ -189,7 +201,7 @@ static void kv_get_handler(http_response *response, const http_request *request,
   free(bytes);
   json_builder_free(b);
   free(value);
-  free(key);
+  key_free(key, key_buf);
 }
 
 typedef struct {
@@ -228,6 +240,52 @@ static void respond_change(http_response *response, kv_store *store, bool sync, 
   }
 }
 
+/** Skip JSON whitespace from p; return the first other byte or end. */
+static const char *skip_ws(const char *p, const char *end) {
+  while (p != end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) {
+    p++;
+  }
+  return p;
+}
+
+/** If p (whitespace skipped) starts with the n bytes of s, return the byte after them, else NULL.
+ */
+static const char *expect(const char *p, const char *end, const char *s, size_t n) {
+  p = skip_ws(p, end);
+  return (size_t)(end - p) >= n && memcmp(p, s, n) == 0 ? p + n : NULL;
+}
+
+/**
+ * Fast path for the usual body {"value":"..."} whose string has no escape and no control byte:
+ * set *value (borrowed from body) and *len and return true. Any other body returns false, and the
+ * caller uses the JSON parser, which handles escapes, other key orders and errors.
+ */
+static bool plain_value(const char *body, size_t body_len, const char **value, size_t *len) {
+  const char *end = body + body_len;
+  const char *p = expect(body, end, "{", 1);
+  p = p ? expect(p, end, "\"value\"", 7) : NULL;
+  p = p ? expect(p, end, ":", 1) : NULL;
+  p = p ? expect(p, end, "\"", 1) : NULL;
+  if (!p) {
+    return false;
+  }
+  const char *start = p;
+  while (p != end && *p != '"') {
+    if (*p == '\\' || (unsigned char)*p < 0x20) {
+      return false;
+    }
+    p++;
+  }
+  const char *close = p == end ? NULL : expect(p + 1, end, "}", 1);
+  if (!close || skip_ws(close, end) != end ||
+      !json_valid_utf8((const unsigned char *)start, (size_t)(p - start))) {
+    return false;
+  }
+  *value = start;
+  *len = (size_t)(p - start);
+  return true;
+}
+
 /** Handle POST /<key> {"value": string}, with the stamp headers from cp. */
 static void kv_post(http_response *response, const http_request *request, kv_store *store,
                     bool sync) {
@@ -236,18 +294,23 @@ static void kv_post(http_response *response, const http_request *request, kv_sto
     return;
   }
   size_t key_len;
-  char *key = key_copy(response, request, &key_len);
+  char key_buf[KEY_STACK];
+  char *key = key_copy(response, request, &key_len, key_buf);
   if (!key) {
     return;
   }
 
   http_str body = http_req_body(request);
-  json_doc *doc = json_parse(body.ptr, body.len);
   size_t value_len;
-  const char *value = json_str(json_get(json_doc_root(doc), "value"), &value_len);
+  const char *value = NULL;
+  json_doc *doc = NULL;
+  if (!plain_value(body.ptr, body.len, &value, &value_len)) {
+    doc = json_parse(body.ptr, body.len);
+    value = json_str(json_get(json_doc_root(doc), "value"), &value_len);
+  }
   if (value == NULL) {
     json_doc_free(doc);
-    free(key);
+    key_free(key, key_buf);
     static const char message[] = "want {\"value\": string}\n";
     http_write(response, 400, message, sizeof(message) - 1);
     return;
@@ -255,7 +318,7 @@ static void kv_post(http_response *response, const http_request *request, kv_sto
 
   int put_value = kv_store_put(store, key, value, value_len, &stamp);
   json_doc_free(doc);
-  free(key);
+  key_free(key, key_buf);
   int code = 200;
   if (put_value == -2) {
     code = 503;
@@ -273,13 +336,14 @@ static void kv_del(http_response *response, const http_request *request, kv_stor
     return;
   }
   size_t key_len;
-  char *key = key_copy(response, request, &key_len);
+  char key_buf[KEY_STACK];
+  char *key = key_copy(response, request, &key_len, key_buf);
   if (!key) {
     return;
   }
 
   int del_value = kv_store_del(store, key, &stamp);
-  free(key);
+  key_free(key, key_buf);
 
   if (del_value == 0) {
     respond_change(response, store, sync, 404, "Key not found.\n");
