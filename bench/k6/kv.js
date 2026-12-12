@@ -8,6 +8,9 @@ const ZIPF_S = Number(__ENV.ZIPF_S || 0.99);
 const P99_MS = Number(__ENV.P99_MS || 50);
 const MODE = __ENV.MODE || 'ramp';
 const PRELOAD = (__ENV.PRELOAD || '1') !== '0';
+// Direct mode: comma-separated node base URLs. Each key goes to NODE_URLS[FNV-1a(key) % count],
+// so a key always hits the same node, and BASE_URL (cp) gets no requests.
+const NODE_URLS = (__ENV.NODE_URLS || '').split(',').filter(Boolean);
 
 // step: one constant-arrival-rate run at RATE. closed: VUS virtual users, each sends its next
 // request when the last one returns, for DURATION. ramp: START_RATE to MAX_RATE in STAGES steps,
@@ -69,7 +72,24 @@ for (let r = 0; r < KEYS; r++) {
   cdf[r] /= total;
 }
 
-function zipfKey() {
+// 32-bit FNV-1a of the key string.
+function fnv1a(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+// Base URL per key rank; one small array per VU, so the hash is not computed per request.
+const nodeOf = new Uint8Array(KEYS);
+for (let r = 0; NODE_URLS.length && r < KEYS; r++) {
+  nodeOf[r] = fnv1a(`key_${r}`) % NODE_URLS.length;
+}
+const baseFor = NODE_URLS.length ? (r) => NODE_URLS[nodeOf[r]] : () => BASE_URL;
+
+function zipfRank() {
   const u = Math.random();
   let lo = 0;
   let hi = KEYS - 1;
@@ -81,7 +101,7 @@ function zipfKey() {
       hi = mid;
     }
   }
-  return `key_${lo}`;
+  return lo;
 }
 
 const body = JSON.stringify({ value: 'x'.repeat(VALUE_SIZE) });
@@ -95,7 +115,7 @@ export function setup() {
   for (let i = 0; i < KEYS; i += 200) {
     const batch = [];
     for (let k = i; k < Math.min(i + 200, KEYS); k++) {
-      batch.push(['POST', `${BASE_URL}/key_${k}`, body, params]);
+      batch.push(['POST', `${baseFor(k)}/key_${k}`, body, params]);
     }
     for (const res of http.batch(batch)) {
       if (res.status !== 200) {
@@ -109,7 +129,8 @@ const readParams = { tags: { op: 'read', phase: 'main', name: 'kv' } };
 const writeParams = postParams({ op: 'write', phase: 'main', name: 'kv' });
 
 export default function () {
-  const url = `${BASE_URL}/${zipfKey()}`;
+  const r = zipfRank();
+  const url = `${baseFor(r)}/key_${r}`;
   if (Math.random() * 100 < READ_PCT) {
     http.get(url, readParams);
   } else {
