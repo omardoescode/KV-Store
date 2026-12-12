@@ -2,7 +2,8 @@
 """Tests of the control plane (cp) through its HTTP API, with nodes as local processes.
 
 Starts build/kv-cp-proc (cp linked with the process driver) and the storage nodes it spawns from
-build/app. KV_CP_FAULT makes the process driver kill a node, or cp, when a phase starts.
+build/app. StaticDriverTest starts build/app nodes itself and build/kv-cp-static (and
+build-fast/kv-cp-static if built) with KV_CP_NODES. KV_CP_FAULT makes the process driver kill a node, or cp, when a phase starts.
 Run: python3 tests/cp_test.py [-k name]
 """
 import http.client
@@ -19,12 +20,16 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CP_BIN = os.path.join(ROOT, 'build', 'kv-cp-proc')
+CP_STATIC_BIN = os.path.join(ROOT, 'build', 'kv-cp-static')
+CP_FAST_STATIC_BIN = os.path.join(ROOT, 'build-fast', 'kv-cp-static')
 NODE_BIN = os.path.join(ROOT, 'build', 'app')
 # Command prefix for cp, e.g. valgrind (tests/memcheck.sh).
 CP_WRAPPER = os.environ.get('KV_CP_WRAPPER', '').split()
 # Separate ports let several test runs go in parallel.
 CP_PORT = int(os.environ.get('KV_TEST_CP_PORT', 7980))
 BASE_PORT = int(os.environ.get('KV_TEST_BASE_PORT', 7990))
+# Nodes that StaticDriverTest starts itself.
+STATIC_BASE_PORT = int(os.environ.get('KV_TEST_STATIC_BASE_PORT', BASE_PORT + 50))
 
 
 def request(port, method, path, body=None, headers=None, timeout=10):
@@ -52,6 +57,8 @@ def wait_for(cond, timeout=20, what='condition'):
 
 class Cluster:
     """One cp process and its node processes, in a temp dir that holds cp.db and node data."""
+
+    bin = CP_BIN
 
     def __init__(self, **env):
         self.dir = tempfile.mkdtemp(prefix='kv-cp-test-')
@@ -82,7 +89,7 @@ class Cluster:
         full = dict(os.environ)
         full.update(self.env)
         with open(os.path.join(self.dir, 'cp.stderr'), 'ab') as err:
-            self.proc = subprocess.Popen(CP_WRAPPER + [CP_BIN], env=full, stdout=subprocess.DEVNULL,
+            self.proc = subprocess.Popen(CP_WRAPPER + [self.bin], env=full, stdout=subprocess.DEVNULL,
                                          stderr=err)
         n = wait_nodes if wait_nodes is not None else int(self.env.get('KV_CP_INITIAL_NODES', 1))
         if n:
@@ -457,6 +464,115 @@ class FailureTest(ClusterTest):
         c.wait_active(1, 30)
         for i in range(20):
             self.assertEqual(c.get(f'k{i}'), f'v{i}')
+
+
+class StaticNodes:
+    """Nodes that the test starts itself, for cp with the static driver (KV_CP_NODES)."""
+
+    def __init__(self, n, base_port):
+        self.dir = tempfile.mkdtemp(prefix='kv-static-nodes-')
+        self.ports = [base_port + i for i in range(1, n + 1)]
+        self.procs = {}
+        for node_id in range(1, n + 1):
+            self.start(node_id)
+
+    def start(self, node_id):
+        port = self.ports[node_id - 1]
+        env = dict(os.environ, KV_LISTEN_ADDR=f'127.0.0.1:{port}', KV_THREADS='2',
+                   KV_DB_PATH=os.path.join(self.dir, f'node-{node_id}.db'),
+                   KV_LOG_PATH=os.path.join(self.dir, f'node-{node_id}.log'))
+        self.procs[node_id] = subprocess.Popen([NODE_BIN], env=env, stdout=subprocess.DEVNULL,
+                                               stderr=subprocess.DEVNULL)
+        wait_for(lambda: request(port, 'GET', '/_internal/health')[0] == 200, 10,
+                 f'node {node_id} on port {port}')
+
+    def kill(self, node_id):
+        self.procs[node_id].kill()
+        self.procs[node_id].wait()
+
+    def env(self):
+        # Node 1 by name: cp resolves it.
+        hosts = ['localhost'] + ['127.0.0.1'] * (len(self.ports) - 1)
+        return ','.join(f'{h}:{p}' for h, p in zip(hosts, self.ports))
+
+    def close(self):
+        for proc in self.procs.values():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class StaticDriverTest(ClusterTest):
+    """cp linked with the static driver: it adopts the KV_CP_NODES nodes and starts none."""
+
+    def nodes(self, n=3):
+        nodes = StaticNodes(n, STATIC_BASE_PORT)
+        self.addCleanup(nodes.close)
+        return nodes
+
+    def static_cluster(self, cp_bin, nodes, **env):
+        if cp_bin == CP_FAST_STATIC_BIN and not os.path.exists(cp_bin):
+            self.skipTest(f'{cp_bin} not built (make FAST=1)')
+        c = self.cluster(KV_CP_NODES=nodes.env(), **env)
+        if 'KV_CP_INITIAL_NODES' not in env:
+            # Default: the count of KV_CP_NODES.
+            del c.env['KV_CP_INITIAL_NODES']
+        c.bin = cp_bin
+        c.node_req = lambda node_id, method, path, body=None: request(
+            nodes.ports[node_id - 1], method, path, body)
+        return c
+
+    def test_cp_routes_to_listed_nodes(self):
+        nodes = self.nodes()
+        c = self.static_cluster(CP_STATIC_BIN, nodes, KV_CP_REPLICAS=2)
+        c.start(wait_nodes=3)
+        self.assertEqual({i: n['addr'] for i, n in c.nodes().items()},
+                         {i: f'127.0.0.1:{p}' for i, p in enumerate(nodes.ports, 1)})
+        for i in range(30):
+            self.assertEqual(c.put(f'k{i}', f'v{i}'), 200)
+        self.assertEqual(c.get('k1'), 'v1')
+        self.assertEqual(c.delete('k0'), 200)
+        self.assertEqual(c.get('k0'), 404)
+        dumps = {n: c.dump(n) for n in (1, 2, 3)}
+        for i in range(30):
+            holders = [n for n in dumps if f'k{i}' in dumps[n]]
+            self.assertEqual(len(holders), 2, f'k{i} on {holders}')
+        self.assertTrue(all(dumps[n]['k0'][2] for n in dumps if 'k0' in dumps[n]))
+        self.assertTrue(all(dumps[n]['k1'][0] == 'v1' for n in dumps if 'k1' in dumps[n]))
+
+    def test_dead_node_is_taken_back_once_it_runs_again(self):
+        nodes = self.nodes()
+        c = self.static_cluster(CP_STATIC_BIN, nodes, KV_CP_REPLICAS=2)
+        c.start(wait_nodes=3)
+        nodes.kill(3)
+        wait_for(lambda: c.nodes()[3]['state'] != 'ACTIVE', 10, 'node 3 not ACTIVE')
+        nodes.start(3)
+        c.wait_active(3, timeout=60)
+        self.assertEqual(c.nodes()[3]['addr'], f'127.0.0.1:{nodes.ports[2]}')
+
+    def test_cp_refuses_more_nodes_than_listed(self):
+        nodes = self.nodes(2)
+        c = self.static_cluster(CP_STATIC_BIN, nodes, KV_CP_MAX_NODES=3, KV_CP_REPLICAS=1)
+        c.start(wait_nodes=0)
+        self.assertEqual(c.proc.wait(10), 1)
+        self.assertIn('KV_CP_NODES', c.stderr())
+
+    def test_fast_cp_routes_to_listed_nodes(self):
+        nodes = self.nodes()
+        c = self.static_cluster(CP_FAST_STATIC_BIN, nodes)
+        c.start(wait_nodes=0)
+        wait_for(lambda: len(c.nodes()) == 3, 20, 'FAST cp up')
+        for i in range(30):
+            self.assertEqual(c.put(f'k{i}', f'v{i}'), 200)
+        self.assertEqual(c.get('k1'), 'v1')
+        self.assertEqual(c.delete('k0'), 200)
+        self.assertEqual(c.get('k0'), 404)
+        dumps = {n: c.dump(n) for n in (1, 2, 3)}
+        for i in range(1, 30):
+            holders = [n for n in dumps if f'k{i}' in dumps[n]]
+            self.assertEqual(len(holders), 1, f'k{i} on {holders}')
+        self.assertTrue(all(len(d) > 0 for d in dumps.values()), 'a node got no keys')
 
 
 class Writer(threading.Thread):

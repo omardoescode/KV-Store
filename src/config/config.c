@@ -129,6 +129,24 @@ static int load_driver_settings(cp_config *cfg) {
   return 0;
 }
 
+/** Set *nodes to KV_CP_NODES, or NULL if unset or empty. Returns its entry count, or -1. */
+static long node_list(const char **nodes) {
+  const char *v = getenv("KV_CP_NODES");
+  if (!v || !*v) {
+    return 0;
+  }
+  long count = 1;
+  for (const char *p = v; *p; p++) {
+    count += *p == ',';
+  }
+  if (count > 1024) {
+    (void)fprintf(stderr, "config: KV_CP_NODES has %ld entries, at most 1024\n", count);
+    return -1;
+  }
+  *nodes = v;
+  return count;
+}
+
 int cp_config_load(cp_config *cfg) {
   static const char *const required[] = {"KV_CP_LISTEN_ADDR", "KV_CP_DB_PATH", "KV_CP_LOG_PATH"};
   const char *values[3];
@@ -162,6 +180,15 @@ int cp_config_load(cp_config *cfg) {
   long probe_fails = 3;
   long forward_ms = 2000;
   long base_port = 7900;
+  const char *nodes = NULL;
+  long node_count = node_list(&nodes);
+  if (node_count < 0) {
+    return -1;
+  }
+  if (nodes) {
+    initial = node_count;
+    max_nodes = node_count;
+  }
   if (env_range("KV_CP_THREADS", &threads, 0, 1024) != 0 ||
       env_range("KV_CP_INITIAL_NODES", &initial, 1, 1024) != 0 ||
       env_range("KV_CP_MAX_NODES", &max_nodes, 1, 1024) != 0) {
@@ -192,6 +219,11 @@ int cp_config_load(cp_config *cfg) {
   if (initial > max_nodes) {
     (void)fprintf(stderr, "config: KV_CP_INITIAL_NODES=%ld must be <= KV_CP_MAX_NODES=%ld\n",
                   initial, max_nodes);
+    return -1;
+  }
+  if (nodes && max_nodes > node_count) {
+    (void)fprintf(stderr, "config: KV_CP_MAX_NODES=%ld must be <= the %ld entries of KV_CP_NODES\n",
+                  max_nodes, node_count);
     return -1;
   }
   if (read_quorum > replicas || write_quorum > replicas) {
@@ -230,5 +262,7 @@ int cp_config_load(cp_config *cfg) {
   const char *image = getenv("KV_CP_NODE_IMAGE");
   cfg->node_image = image && *image ? image : "kv-storage";
   cfg->node_base_port = (int)base_port;
+  cfg->nodes = nodes;
+  cfg->node_count = (int)node_count;
   return load_driver_settings(cfg);
 }
