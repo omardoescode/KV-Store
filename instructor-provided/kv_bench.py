@@ -6,6 +6,7 @@ Usage:
   python kv_bench.py get      # read + verify only, e.g. after restarting the server (durability)
 """
 
+import os
 import queue
 import sys
 import threading
@@ -15,8 +16,9 @@ import requests
 
 BASE_URL = "http://127.0.0.1:7890"
 EXPECTED_NODES = 3
-NUM_THREADS = 3
-OPS_PER_THREAD = 100
+# Override with env vars, e.g. NUM_THREADS=32 OPS_PER_THREAD=1000 python kv_bench.py
+NUM_THREADS = int(os.environ.get("NUM_THREADS", 3))
+OPS_PER_THREAD = int(os.environ.get("OPS_PER_THREAD", 100))
 NUM_KEYS = NUM_THREADS * OPS_PER_THREAD  # keys per phase
 PRINT_INTERVAL = 3  # seconds between intermediate reports
 MAX_LOGGED_PROBLEMS = 5  # print the first few errors/mismatches, count the rest

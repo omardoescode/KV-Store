@@ -329,6 +329,7 @@ def measure(args, read_pct, rate, summary_path, cluster, url=None, vus=None):
         avg_ms=metric(summary, "http_req_duration{phase:main}", "avg"),
         error_pct=(metric(summary, "http_req_failed{phase:main}", "rate", 0) or 0) * 100,
         dropped_pct=dropped / max(1, iterations + dropped) * 100,
+        wrong_bodies=metric(summary, "wrong_body", "count", 0) or 0,
     )
     for op, tag in (("", "phase:main"), ("read_", "op:read"), ("write_", "op:write")):
         for q, name in (("med", "p50"), ("p(95)", "p95"), ("p(99)", "p99")):
@@ -336,6 +337,8 @@ def measure(args, read_pct, rate, summary_path, cluster, url=None, vus=None):
     reasons = []
     if row["error_pct"] >= args.max_error * 100:
         reasons.append(f"errors {row['error_pct']:.2f}%")
+    if row["wrong_bodies"]:
+        reasons.append(f"{row['wrong_bodies']} wrong bodies")
     if (row["p99_ms"] or 0) >= args.p99_ms:
         reasons.append(f"p99 {row['p99_ms']:.1f} ms")
     if row["dropped_pct"] > args.max_dropped * 100:
@@ -790,7 +793,7 @@ def run(args):
         fields = ["started_at", "commit", "driver", "repeat", "nodes", "replicas", "write_quorum", "read_quorum", "read_pct",
                   "kind", "rate",
                   "vus", "achieved_rps", "avg_ms", "p50_ms", "p95_ms", "p99_ms", "read_p50_ms", "read_p95_ms", "read_p99_ms",
-                  "write_p50_ms", "write_p95_ms", "write_p99_ms", "error_pct", "dropped_pct", "cp_cpu",
+                  "write_p50_ms", "write_p95_ms", "write_p99_ms", "error_pct", "wrong_bodies", "dropped_pct", "cp_cpu",
                   "nodes_cpu", "dind_cpu", "k6_cpu", "load1", "k6_exit", "node_events", "node_event_detail",
                   "ok", "reason", "summary_file", *knobs(args)]
         with open(os.path.join(out, "summary.csv"), "w", newline="") as stream:
