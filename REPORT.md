@@ -37,6 +37,28 @@ All requests go through the proxy.
 
 5,000 keys per worker and phase. No GET returned a wrong value.
 
+## Results: C load generator
+
+`bench/loadgen.c`, 10 s per run, 10,000 keys, 100-byte values, 95% reads. Each process got its
+own CPUs (`taskset`) and one thread per CPU. 32 CPUs in total, shared by the load generator and
+the servers. Error rate 0.00% and no wrong values in every run.
+
+| Path | Pipelining (requests in flight per connection) | Connections | CPUs: nodes / proxy / load generator | ops/s | Avg latency |
+|---|---:|---:|---|---:|---:|
+| Direct | 1 (none) | 96 | 18 / - / 14 | 1,385,993 | 0.069 ms |
+| Direct | 4 | 96 | 18 / - / 14 | 1,862,791 | 0.206 ms |
+| Direct | 64 | 96 | 18 / - / 14 | **1,964,555** | 3.126 ms |
+| Proxy | 1 (none) | 64 | 12 / 14 / 6 | 622,354 | 0.103 ms |
+| Proxy | 16 | 64 | 12 / 16 / 4 | **790,982** | 1.294 ms |
+
+How the CPUs are shared matters more than any setting:
+
+- Nodes with 6 CPUs and the load generator with 26 CPUs: 525,000 ops/s (direct). The nodes were
+  the limit.
+- Nodes with 18 CPUs: 1,375,000 ops/s.
+- Through the proxy, one request costs the proxy about 2 times the CPU time of the node, so the
+  proxy needs the most CPUs.
+
 ## Comparison: provided script, unchanged
 
 The provided script uses the `requests` library and 3 threads in one process. On the same machine and build:

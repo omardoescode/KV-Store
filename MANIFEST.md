@@ -25,6 +25,7 @@ src/
 third_party/              H2O, yyjson, SipHash (libraries)
 tests/                    Unit and end-to-end tests
 bench/                    Our development benchmarks (k6)
+  loadgen.c               Fast load generator in C (see README.md)
 .env.example, .env.cp.example   Example settings for a node and the proxy
 LICENSE                   License
 ```

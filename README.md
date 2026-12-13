@@ -72,3 +72,22 @@ proxy costs.
 ```sh
 python3 instructor-provided/kv_bench_direct.py
 ```
+
+### Faster load generator (C)
+
+`bench/loadgen.c` is a load generator in C, much faster than Python. Every request is still one
+GET or one POST. It keeps several requests in flight on each connection (HTTP/1.1 pipelining), and
+the server answers each request on its own.
+
+```sh
+gcc -O2 -pthread -o loadgen bench/loadgen.c
+# THREADS CONNS DEPTH SECONDS READ_PCT KEYS VALUE_SIZE TARGETS
+./loadgen 4 64 16 10 95 10000 100 127.0.0.1:7890                                     # through the proxy
+./loadgen 14 32 64 10 95 10000 100 127.0.0.1:7901,127.0.0.1:7902,127.0.0.1:7903     # direct to the nodes
+```
+
+- `CONNS`: connections to each target. `DEPTH`: requests in flight on each connection (1 = no
+  pipelining).
+- It writes every key first, then runs for `SECONDS` and prints ops/s, latency, errors and GETs
+  with a wrong value.
+- It counts as one client program; each connection acts as one client.
